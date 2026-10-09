@@ -30,8 +30,34 @@ _vendor = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
 if os.path.isdir(_vendor) and _vendor not in sys.path:
     sys.path.insert(0, _vendor)
 
-import serial
-from serial.tools import list_ports
+
+def _record_import_failure(err):
+    """An import failure kills a hidden logger before record_exit() exists.
+
+    6.19 cause 2 was exactly that - every logger died on "import serial" -
+    and the launcher could only guess. Same file and format as record_exit(),
+    from the command line alone, since lift_decode may be what failed.
+    """
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if len(args) < 2 or not args[1].isdigit():
+        return
+    folder = (os.path.dirname(os.path.abspath(args[2])) if len(args) > 2
+              else os.path.dirname(os.path.abspath(__file__)))
+    try:
+        with open(os.path.join(folder, f"capture_lift_{args[1]}.exit"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} pid={os.getpid()} "
+                     f"crashed at import: {type(err).__name__}: {err}\n")
+    except OSError:
+        pass
+
+
+try:
+    import serial
+    from serial.tools import list_ports
+except BaseException as _e:
+    _record_import_failure(_e)
+    raise
 
 # usage: python log_lift.py PORT [LIFT] [logfile]
 #     e.g. python log_lift.py COM5 2            -> capture_lift_2.log
@@ -46,7 +72,11 @@ from serial.tools import list_ports
 # corruption into a refusal to start.
 #
 # All loggers share one STOP_CAPTURE file, so creating it stops every capture.
-from lift_decode import lift_id, lift_label     # single source of lift naming
+try:
+    from lift_decode import lift_id, lift_label     # single source of lift naming
+except BaseException as _e:
+    _record_import_failure(_e)
+    raise
 
 # --listen: never transmit, just record. Required on a one-way RS485 link
 # where the transceiver is strapped transmit-only and the board cannot hear us.
@@ -199,6 +229,8 @@ def identify(port, secs=IDENT_S):
       gone        the port vanished between listing it and opening it
       quiet       traffic, but no identity within the beacon interval
       silent      not one byte
+      half-bound  a CH340 whose driver bound only partly (CLAUDE.md 7.1) -
+                  nobody holds it, and only unplugging it cures it
       error       anything else, described in the second value
 
     Windows opens a COM port exclusively, so a port a logger is recording on
@@ -213,6 +245,8 @@ def identify(port, secs=IDENT_S):
         txt = str(e)
         if port_busy(e):
             return "claimed", None
+        if "None, 31)" in txt:
+            return "half-bound", None
         if "FileNotFoundError" in txt or "cannot find" in txt:
             return "gone", None
         return "error", txt[:80]
@@ -237,6 +271,10 @@ def identify(port, secs=IDENT_S):
 def candidate_ports():
     return [p.device for p in list_ports.comports()
             if "CH340" in (p.description or "") or "USB" in (p.description or "")]
+
+
+SEARCH_LOG_EVERY_S = 60.0
+_search_logged = {}       # id(log) -> (last summary written, when)
 
 
 def reacquire(lift, log=None, probe=identify):
@@ -271,10 +309,19 @@ def reacquire(lift, log=None, probe=identify):
             matches.append(port)
 
     summary = " ".join("%s=%s" % kv for kv in sorted(seen.items())) or "no ports"
-    if log is not None:
+    # One line per pass would be one line every three seconds while every
+    # other port is claimed - 28,800 a day for a dongle that stays dead, in a
+    # log that is committed. Write when what was seen changes, when the search
+    # ends, and otherwise once a minute so the search still reads as alive
+    # (capture_status calls a search older than ten minutes STALE).
+    last = _search_logged.get(id(log))
+    now = time.time()
+    if log is not None and (matches or last is None or last[0] != summary
+                            or now - last[1] >= SEARCH_LOG_EVERY_S):
         log.write("--- searching for Lift %s: %s %s ---%s"
                   % (lift, summary, datetime.now().strftime("%H:%M:%S"),
                      chr(10)))
+        _search_logged[id(log)] = (summary, now)
 
     if len(matches) > 1:
         raise SystemExit(
@@ -411,21 +458,40 @@ def live_python_since(pid):
 
 # How much later than the pid file's mtime a process may have been created and
 # still count as the file's writer. The writer existed before it wrote, so in a
-# steady clock the answer is "not at all" - but the clock is not steady at boot,
-# when Windows corrects it from the network seconds after the loggers start,
-# and a backward step there must not make a live logger look like a stranger
-# that inherited its number. Real reuse comes much later than this.
+# steady clock the answer is "not at all" - but the clock is not steady just
+# after boot, when Windows corrects it from the network seconds after the
+# loggers start, and a backward step there must not make a live logger look
+# like a stranger that inherited its number. So the wide allowance applies only
+# to pid files written in the first BOOT_CLOCK_WINDOW_S after boot; later ones
+# get a few seconds. (Windows does hand a freed pid to a new process within a
+# minute - seen twice in testing - so a blanket 300 s would mistake reuse for
+# the writer all day long.) start_captures.ps1 and capture_status.py use the
+# same three numbers.
 PID_REUSE_SLACK_S = 300.0
+PID_REUSE_SLACK_LATE_S = 5.0
+BOOT_CLOCK_WINDOW_S = 600.0
+
+
+def boot_time():
+    """Epoch seconds of the last boot: monotonic() counts from it on Windows."""
+    return time.time() - time.monotonic()
+
+
+def pid_reuse_slack(written):
+    return (PID_REUSE_SLACK_S if written - boot_time() < BOOT_CLOCK_WINDOW_S
+            else PID_REUSE_SLACK_LATE_S)
 
 
 def pidfile_names_live_logger(path):
-    """The pid in `path` if it still names the python process that wrote it.
+    """(pid, created, written) if `path` still names the python that wrote it.
 
     Windows reuses pid numbers, so "a live python.exe has that pid" is not
     enough: the writer existed when the file was written, so a process created
-    well AFTER the file's mtime is somebody else that inherited the number.
-    The content is read before the mtime, so a file rewritten in between is
-    judged by an mtime at least as new as the pid it holds.
+    after the file's mtime (beyond pid_reuse_slack) is somebody else that
+    inherited the number, and a file older than the boot names a process of a
+    machine that no longer exists. The content is read before the mtime, so a
+    file rewritten in between is judged by an mtime at least as new as the pid
+    it holds.
     """
     try:
         with open(path, encoding="utf-8") as fh:
@@ -433,12 +499,12 @@ def pidfile_names_live_logger(path):
         written = os.path.getmtime(path)
     except OSError:
         return None
-    if not txt.isdigit() or int(txt) == os.getpid():
+    if not txt.isdigit() or int(txt) == os.getpid() or written < boot_time():
         return None
     since = live_python_since(int(txt))
-    if since is None or since > written + PID_REUSE_SLACK_S:
+    if since is None or since > written + pid_reuse_slack(written):
         return None
-    return int(txt)
+    return int(txt), since, written
 
 
 def claim_lift(lift, folder):
@@ -461,11 +527,16 @@ def claim_lift(lift, folder):
     # file is the only sign of it.
     other = pidfile_names_live_logger(pidfile)
     if other:
+        pid, created, written = other
+        when = ("%.0f s before" % (written - created) if created <= written
+                else "%.0f s after" % (created - written))
+        lock = (f"no logger holds capture_lift_{lift}.lock" if not _lock_problem
+                else f"the lock could not be checked ({_lock_problem})")
         raise SystemExit(
-            f"NOT STARTING - {os.path.basename(pidfile)} names pid {other}, a "
-            f"live python that predates the file: a logger for Lift {lift} "
-            f"from before the per-lift lock.\n"
-            f"  If that pid is not a capture, delete the pid file and start "
+            f"NOT STARTING - {os.path.basename(pidfile)} names pid {pid}, a live "
+            f"python created {when} the file was written, and {lock}: most "
+            f"likely a logger for Lift {lift} from before the per-lift lock.\n"
+            f"  If pid {pid} is not a capture, delete the pid file and start "
             f"again.")
     try:
         with open(pidfile, "w", encoding="utf-8") as fh:
@@ -654,8 +725,8 @@ def main():
               f"  lift={LIFT or '?'}  port={PORT} =====\n")
     if _lock_problem:
         log.write(f"--- WARNING running without the per-lift lock ({_lock_problem}) - "
-                  f"a second logger on this lift is not prevented "
-                  f"{datetime.now():%H:%M:%S} ---\n")
+                  f"only the pid-file check guards against a second logger on "
+                  f"this lift {datetime.now():%H:%M:%S} ---\n")
     print(f"{lift_label(LIFT) if LIFT else '(unnamed lift)'} on {PORT}")
     print(f"logging to {LOG}")
     print(f"stop by creating {STOP}\n")
@@ -668,8 +739,12 @@ def main():
         # whether it was looking, wedged or dead. Its pid file exists from the
         # start now too, so a search is "alive, searching" - not STOPPED (which
         # invites a second logger) and not CAPTURING (which it is not yet).
+        # A first pass can take ~35 s per free port, so the search announces
+        # itself before the pass, not only after it.
         print(f"searching for Lift {LIFT} by identity "
               f"(~{IDENT_S:.0f}s per port, transmitting nothing)")
+        log.write(f"--- searching for Lift {LIFT} by identity, transmitting nothing "
+                  f"(up to {IDENT_S:.0f}s per free port) {datetime.now():%H:%M:%S} ---\n")
         found = None
         while found is None:
             if os.path.exists(STOP):
@@ -703,6 +778,7 @@ def main():
     HEARTBEAT_S = 60      # ask the board to restate itself this often
 
     while not os.path.exists(STOP):
+        opening = False   # True only while open_quiet() itself is running
         try:
             # Windows numbers CH340 ports by which socket they sit in, so a
             # dongle put back in a different socket comes up under a different
@@ -723,7 +799,9 @@ def main():
                     force_scan = False
 
             if ser is None:
+                opening = True
                 ser = open_quiet(PORT)
+                opening = False
                 busy_since = None      # it opened: any busy spell is over, and
                                        # a later one gets the full BUSY_WAIT_S
                 if LISTEN_ONLY:
@@ -923,7 +1001,11 @@ def main():
             # retries cannot fall into step with a search that keeps coming
             # back. One line on the way in and one on giving up - not one per
             # retry - and a port held for good still ends in a loud exit.
-            if not armed_once and port_busy(e):
+            # Only a failed OPEN counts: a port that opens and then fails its
+            # reads with the same winerror 5 (a device pulled or flapping) is
+            # a fault, and goes to the three tries below - counted as busy, it
+            # reset the clock on every successful open and never exited.
+            if not armed_once and opening and port_busy(e):
                 now = time.time()
                 if busy_since is None:
                     busy_since = now

@@ -33,6 +33,8 @@ FAKE_SERIAL = r'''
 across processes like a real Windows COM port."""
 import json, msvcrt, os, time
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if os.path.exists(os.path.join(_ROOT, "IMPORT_FAILS")):
+    raise ImportError("fake serial told to fail its import")
 
 def _config():
     with open(os.path.join(_ROOT, "fake_ports.json"), encoding="utf-8") as fh:
@@ -82,6 +84,9 @@ class Serial:
         out = b""
         while time.time() < end and not out:
             now = time.time()
+            if self._cfg.get("fault") == "read-denied":
+                raise SerialException("ClearCommError failed (PermissionError(13, "
+                                      "'Access is denied.', None, 5))")
             if now >= self._next_beacon:
                 out += b"FW IODebug 1.2.2 2026-08-31 LIFT=%s\r\n" % self._cfg["lift"].encode()
                 self._next_beacon += 30
@@ -301,7 +306,7 @@ try:
 except subprocess.TimeoutExpired:
     e.kill()
     e_err = "(still running)"
-check("S4 refuses while a pre-lock logger's pid is live", "predates the file" in e_err, e_err)
+check("S4 refuses while a pre-lock logger's pid is live", "from before the per-lift lock" in e_err, e_err)
 check("S4 ...and leaves that pid file alone",
       (read("capture_lift_9.pid") or "").strip() == str(legacy.pid))
 
@@ -400,6 +405,32 @@ stop_all([q])
 os.chmod(lockf, 0o666)
 check("S11 ...STOP leaves the record 'stopped: STOP_CAPTURE'",
       ("pid=%d stopped: STOP_CAPTURE" % q.pid) in (read("capture_lift_9.exit") or ""),
+      repr(read("capture_lift_9.exit")))
+
+# --- S12: the port opens, then every read is refused (winerror 5) -----------
+# Not a busy port: nobody else holds it. Counted as busy it reset the busy
+# clock at every successful open and never exited.
+fresh(9)
+ports({"COM91": {"lift": "9", "fault": "read-denied"}})
+r = logger("COM91", "9", "--listen")
+try:
+    r.wait(30)
+    r_err = r.stderr.read()
+except subprocess.TimeoutExpired:
+    r.kill()
+    r_err = "(still running after 30 s - looping as 'busy'?)"
+check("S12 reads refused after a good open: three tries, then a loud exit",
+      "Never managed to arm" in r_err
+      and "held by another program" not in (read("capture_lift_9.log") or ""), r_err)
+
+# --- S13: a logger that dies importing its modules still says why -----------
+fresh(9)
+open(os.path.join(WORK, "IMPORT_FAILS"), "w").close()
+u = logger("COM91", "9", "--listen")
+u.wait(20)
+os.remove(os.path.join(WORK, "IMPORT_FAILS"))
+check("S13 an import failure leaves an exit record under its pid",
+      ("pid=%d crashed at import: ImportError" % u.pid) in (read("capture_lift_9.exit") or ""),
       repr(read("capture_lift_9.exit")))
 
 shutil.rmtree(WORK, ignore_errors=True)

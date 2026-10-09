@@ -55,7 +55,13 @@ $LogPath = Join-Path $root 'capture_launcher.log'
 function Say([string] $msg) {
     $line = '{0}  {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $msg
     Write-Host $msg
-    try { Add-Content -Path $LogPath -Value $line -Encoding UTF8 } catch { }
+    # Retried: while another launcher has the file open for its own line,
+    # Add-Content fails - and with two launchers running together about 85% of
+    # the lines used to vanish into the empty catch, which is this log's whole
+    # reason to exist (6.19). Two seconds of retries, then give up quietly.
+    for ($i = 0; $i -lt 40; $i++) {
+        try { Add-Content -Path $LogPath -Value $line -Encoding UTF8 -ErrorAction Stop; return } catch { Start-Sleep -Milliseconds 50 }
+    }
 }
 
 # Who is running this, and how? A run from a Scheduled Task and a run from a
@@ -206,12 +212,36 @@ try {
     }
 
     # How much later than its pid file a process may have been created and
-    # still be the file's writer: the clock is corrected from the network
-    # seconds after boot, which is exactly when loggers start. log_lift.py and
-    # capture_status.py use the same number, so the three never disagree.
-    $pidReuseSlack = 300
+    # still be the file's writer. The clock is corrected from the network
+    # seconds after boot - exactly when loggers start - so a pid file written
+    # in the first ten minutes after boot gets 300 s; a later one 5 s, because
+    # Windows hands a freed pid to a new process within a minute. log_lift.py
+    # and capture_status.py use the same three numbers.
+    function Get-PidReuseSlack([datetime] $written) {
+        if (($written - $script:bootTime).TotalSeconds -lt 600) { return 300 }
+        return 5
+    }
+
+    # Remove-Item can end the run with a terminating error, -ErrorAction or
+    # not, when the file vanishes between resolving and deleting it - two
+    # launchers at once, or a logger removing its own pid file on exit.
+    function Remove-Quietly([string] $f) {
+        try { Remove-Item -LiteralPath $f -ErrorAction Stop } catch { }
+    }
 
     function Test-PidAlive([string] $lift) {
+        # Anything failing in here answers "not alive", and that is safe: a
+        # logger started for a lift that does have one is refused by the
+        # lift's lock, or by its own pid-file check, and says so in its .exit
+        # file. An error escaping from here used to end the whole run.
+        try { return (Test-PidAliveInner $lift) }
+        catch {
+            Say ("lift ${lift}: could not judge its pid file (" + $_.Exception.Message + ") - treating it as not running")
+            return $false
+        }
+    }
+
+    function Test-PidAliveInner([string] $lift) {
         # A logger holding the lift's lock is alive, whatever its pid file says
         # and however the clock has moved - and its pid file is never deleted.
         if ((Test-LiftLockHeld $lift) -eq $true) { return $true }
@@ -225,7 +255,7 @@ try {
         # mode. Anything older than the boot is deleted rather than trusted.
         if ($item.LastWriteTime -lt $script:bootTime) {
             Say ("lift $lift has a pid file from before the last boot - discarding it")
-            Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue
+            Remove-Quietly $f
             return $false
         }
         # The pid first, then the write time: a file rewritten in between is
@@ -246,13 +276,15 @@ try {
         # outright cannot remove its pid file, and a python started later can
         # land on the number. The logger that wrote the file existed when it
         # wrote it, so a process CREATED well after that write is somebody else.
-        if ($proc.CreationDate -and $proc.CreationDate -gt $written.AddSeconds($pidReuseSlack)) {
-            Say ("lift $lift's pid file names pid $id, a python started after the file was written - a reused pid, discarding it")
+        $slack = Get-PidReuseSlack $written
+        if ($proc.CreationDate -and $proc.CreationDate -gt $written.AddSeconds($slack)) {
+            Say ("lift $lift's pid file names pid $id, a python created " +
+                 [int]($proc.CreationDate - $written).TotalSeconds + " s after the file was written - a reused pid, discarding it")
             # Only the exact file that was judged: same pid, same write time.
             $again = Get-Item -LiteralPath $f -ErrorAction SilentlyContinue
             if ($again -and $again.LastWriteTime -eq $written -and
                 ((Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue) -match "^\s*$id\s*$")) {
-                Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue
+                Remove-Quietly $f
             }
             return $false
         }
@@ -260,22 +292,29 @@ try {
     }
 
     # Why a logger this run started has already exited, in its own words:
-    # log_lift.py writes capture_lift_<n>.exit on every way out, with its pid.
-    # Quoted only when that pid is the one started here, so another process's
-    # reason is never passed off as this one's. No record at all means the
-    # process never reached Python's exit handling - killed from outside.
-    function Get-ExitReason([string] $lift, $procId) {
+    # log_lift.py writes capture_lift_<n>.exit on every way out - imports
+    # included - as "<date> <time> pid=<n> <reason>". Quoted only when the pid
+    # is the one started here AND the record is no older than that start, so
+    # another process's reason is never passed off as this one's. No record
+    # means the process never got as far as Python's exit handling.
+    function Get-ExitReason([string] $lift, $procId, $since) {
         $f = Join-Path $root ("capture_lift_{0}.exit" -f $lift)
         $t = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
-        if ($t -and $procId -and $t -match ("^\S+ \S+ pid={0} (.*)" -f $procId)) { return $Matches[1].Trim() }
-        return $null
+        if (-not ($t -and $procId -and $since)) { return $null }
+        if ($t -notmatch ("^(\d{{4}}-\d\d-\d\d \d\d:\d\d:\d\d) pid={0} (.*)" -f $procId)) { return $null }
+        $why = $Matches[2].Trim()
+        $at = [datetime]::MinValue
+        if (-not [datetime]::TryParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss',
+                [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref] $at)) { return $null }
+        if ($at -lt $since.AddSeconds(-5)) { return $null }
+        return $why
     }
 
     $missing = @()
     foreach ($l in $wanted) {
         if ($running.ContainsKey("$l")) { continue }
         if (Test-PidAlive $l) {
-            Say ("lift $l is not visible in the process table but its pid file points at a live python - leaving it alone")
+            Say ("lift $l is not visible in the process table, but its lock or pid file shows a live logger - leaving it alone")
             continue
         }
         $missing += $l
@@ -313,6 +352,7 @@ try {
     }
 
     $startedPid = @{}
+    $startedAt = @{}
     function Start-Logger([string] $lift, [string] $port) {
         # not $args: that is an automatic variable in PowerShell
         $procArgs = @('log_lift.py', $port, "$lift", '--listen', '--follow')
@@ -322,6 +362,7 @@ try {
         # task has since run for hours. What actually killed them was
         # "import serial" failing, which the check above now prevents.
         try {
+            $script:startedAt["$lift"] = Get-Date
             $p = Start-Process -FilePath $Python -ArgumentList $procArgs `
                                -WorkingDirectory $root -WindowStyle Hidden -PassThru
             Say ("lift $lift started on $port as pid $($p.Id)")
@@ -388,20 +429,26 @@ try {
         # This used to say, for every death, that they were "being killed,
         # not failing to start". On 9 Oct Lift 3 had in fact failed to start -
         # its own log said so - and the launcher asserted the opposite. Each
-        # logger now leaves its reason with its pid; a process killed from
-        # outside cannot, and that absence is the one case the old text fits.
-        $killed = @()
+        # logger now leaves its reason with its pid, from its imports onward;
+        # a process killed from outside cannot. Report what is known, and
+        # assert nothing beyond it.
+        $silent = @()
         foreach ($l in $dead) {
-            $why = Get-ExitReason $l $startedPid["$l"]
+            if (-not $startedPid.ContainsKey("$l")) {
+                Say ("  lift $l was never started (the FAILED line above says why)")
+                continue
+            }
+            $why = Get-ExitReason $l $startedPid["$l"] $startedAt["$l"]
             if ($why) { Say ("  lift $l exited: " + $why) }
             else {
-                Say ("  lift $l left no exit record - killed from outside, or it died before Python could run")
-                $killed += $l
+                Say ("  lift $l (pid " + $startedPid["$l"] + ") left no exit record - killed from outside, or it died " +
+                     "before Python could write one; run it by hand to see")
+                $silent += $l
             }
         }
-        if ($killed.Count) {
-            Say ('WARNING processes started by this run are already gone without a word (lift ' + ($killed -join ',') +
-                 ') - they are being killed, not failing to start')
+        if ($silent.Count) {
+            Say ('WARNING processes started by this run are already gone without leaving a reason (lift ' +
+                 ($silent -join ',') + ') - most likely killed from outside')
         } else {
             Say 'WARNING processes started by this run are already gone - each one''s own reason is above'
         }

@@ -14,7 +14,7 @@ os.chdir(tempfile.mkdtemp())
 
 def write(lift, *, start="2026-09-12 10:00:00", port="COM7", beacon=1,
           last_age=5, stopped=False, restarts=0, linklost=0,
-          rebind_to=None, wrong_board=None, searching=False):
+          rebind_to=None, wrong_board=None, searching=False, busy=False):
     def t(age):
         return (datetime.now() - timedelta(seconds=age)).strftime("%H:%M:%S")
     L = ["# lift: %d" % lift, "",
@@ -33,6 +33,9 @@ def write(lift, *, start="2026-09-12 10:00:00", port="COM7", beacon=1,
     if searching:
         L.append("--- searching for Lift %d: COM7=claimed COM9=silent %s ---"
                  % (lift, t(last_age)))
+    if busy:
+        L.append("--- %s is held by another program - waiting up to 120s for it %s ---"
+                 % (port, t(last_age)))
     if rebind_to:
         L.append("--- rebound to %s (was %s) %s ---" % (rebind_to, port, t(last_age)))
         L.append("--- FW IODebug 1.2.2 2026-08-31 LIFT=%d %s ---" % (lift, t(last_age)))
@@ -69,6 +72,9 @@ CASES = [
     ("mid-search, line seconds ago",  dict(searching=True), HERE, "SEARCHING"),
     ("search line, then silence",     dict(searching=True, last_age=900),
                                       HERE, "STALE"),
+    # waiting out a port another program holds, before the first arm
+    ("waiting for a busy port",       dict(busy=True, last_age=100), HERE, "WAITING"),
+    ("busy marker, then silence",     dict(busy=True, last_age=400), HERE, "STALE"),
     ("saw a foreign board, then followed",
                                       dict(wrong_board="2", rebind_to="COM9"),
                                       MOVED, "CAPTURING"),
@@ -105,6 +111,7 @@ for name, kw, want in [
     ("hidden process, silent for 10 min", dict(last_age=600), "STALE"),
     ("hidden process, still searching",   dict(searching=True), "SEARCHING"),
     ("hidden process, no beacon",         dict(beacon=None), "DEGRADED"),
+    ("hidden process, waiting for its port", dict(busy=True), "WAITING"),
 ]:
     write(1, **kw)
     got, notes = cs.check(1, {})
@@ -117,6 +124,19 @@ for name, kw, want in [
             print("        " + n)
 cs.pid_alive = real_pid_alive
 
+# a held lock with no usable pid file is still a live logger (the launcher
+# reads it the same way) - not STOPPED, not "restart it"
+real_lock = cs.lift_lock_held
+cs.pid_alive = lambda lift: None
+cs.lift_lock_held = lambda lift: True
+write(1)
+got, notes = cs.check(1, {})
+ok = got == "CAPTURING" and any("lock is held" in n for n in notes)
+fails += 0 if ok else 1
+print("%-4s %-38s want %-10s got %-10s" % ("ok" if ok else "FAIL",
+      "lock held, pid file missing", "CAPTURING", got))
+cs.pid_alive, cs.lift_lock_held = real_pid_alive, real_lock
+
 # --- pid_alive: a reused pid is not the logger that wrote the file -----------
 # Real process, real pid file. The writer of a pid file existed when it wrote
 # it, so a process created after the file's mtime has only inherited the
@@ -128,20 +148,26 @@ try:
     time.sleep(0.5)
     with open("capture_lift_1.pid", "w", encoding="utf-8") as fh:
         fh.write(str(sleeper.pid))
-    # 900 s: past PID_REUSE_SLACK_S (300), the allowance for the clock being
-    # corrected after boot; 200 s: inside it, still taken as the writer
-    for name, back, want in [
-        ("pid file written after the process started", 0, sleeper.pid),
-        ("process 200 s newer than its pid file: clock slack", 200, sleeper.pid),
-        ("process 900 s newer than its pid file: reused pid", 900, None),
+    # The slack depends on how soon after boot the file was written: 300 s in
+    # the first BOOT_CLOCK_WINDOW_S (clock corrections), 5 s after. Both
+    # regimes are forced here, so the result does not depend on the uptime.
+    real_window = cs.BOOT_CLOCK_WINDOW_S
+    for name, window, back, want in [
+        ("pid file written after the process started", 0, 0, sleeper.pid),
+        ("near boot: process 200 s newer - clock slack", 10 ** 9, 200, sleeper.pid),
+        ("near boot: process 900 s newer - reused pid", 10 ** 9, 900, None),
+        ("later: process 30 s newer - reused pid", 0, 30, None),
     ]:
-        if back:
-            t = time.time() - back
-            os.utime("capture_lift_1.pid", (t, t))
+        cs.BOOT_CLOCK_WINDOW_S = window
+        t = time.time() - back
+        os.utime("capture_lift_1.pid", (t, t))
         got = cs.pid_alive(1)
         ok = got == want
         fails += 0 if ok else 1
         print("%-4s %-52s want %-6s got %s" % ("ok" if ok else "FAIL", name, want, got))
+    cs.BOOT_CLOCK_WINDOW_S = real_window
+    t = time.time() - 900
+    os.utime("capture_lift_1.pid", (t, t))
     # A held lock settles it, whatever the times say: a logger is alive.
     holder = subprocess.Popen([sys.executable, "-c",
         "import msvcrt, os, sys, time; fd = os.open('capture_lift_1.lock', os.O_RDWR | os.O_CREAT); "

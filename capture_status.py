@@ -41,10 +41,18 @@ STALE_SECS = 90
 SEARCH_STALE_SECS = 600
 
 # How much later than its pid file a process may have been created and still be
-# the file's writer - the clock is corrected from the network seconds after
-# boot, which is when loggers start. Same number as log_lift.py and
+# the file's writer. The clock is corrected from the network seconds after boot
+# - when loggers start - so a pid file written in the first ten minutes after
+# boot gets 300 s; a later one 5 s, because Windows hands a freed pid to a new
+# process within a minute. Same three numbers as log_lift.py and
 # start_captures.ps1.
 PID_REUSE_SLACK_S = 300
+PID_REUSE_SLACK_LATE_S = 5
+BOOT_CLOCK_WINDOW_S = 600
+
+# A logger waiting out a busy port before its first arm (log_lift.BUSY_WAIT_S
+# is 120 s) writes one marker on the way in; past this it is no longer waiting.
+BUSY_STALE_SECS = 300
 
 DATA = re.compile(r"^(\d\d:\d\d:\d\d)\.\d\d\d\s+(\d+)\s+([0-9A-Fa-f]{13})")
 HEAD = re.compile(r"^===== capture started (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)"
@@ -105,7 +113,7 @@ def read_session(path):
          # --follow can legitimately move a capture to another COM number.
          # Without reading these back, this tool would call a logger that
          # correctly followed its board DEGRADED for being on the "wrong" port.
-         "rebinds": [], "wrong_board": [], "last_search": None,
+         "rebinds": [], "wrong_board": [], "last_search": None, "last_busy": None,
          "last_marker": None}
     for l in lines[i + 1:]:
         d = DATA.match(l)
@@ -151,6 +159,9 @@ def read_session(path):
         elif body.startswith("searching for Lift"):
             s["last_search"] = body
             s["last_marker"] = "search"
+        elif "is held by another program - waiting" in body:
+            s["last_busy"] = body
+            s["last_marker"] = "busy"
     return s
 
 
@@ -223,7 +234,9 @@ def pid_alive(lift):
     name, _, created = out.strip().partition("|")
     if name.lower() != "python.exe":
         return None
-    if created.isdigit() and int(created) > written + PID_REUSE_SLACK_S:
+    slack = (PID_REUSE_SLACK_S if written - boot < BOOT_CLOCK_WINDOW_S
+             else PID_REUSE_SLACK_LATE_S)
+    if created.isdigit() and int(created) > written + slack:
         return None
     return int(pid)
 
@@ -307,7 +320,10 @@ def check(lift, procs):
         # and process existence crosses that privilege boundary where the
         # command line does not.
         alive_pid = pid_alive(lift)
-        if alive_pid:
+        # A held lock is a live logger even when its pid file is missing or
+        # empty - the launcher reads it the same way.
+        held = alive_pid is None and lift_lock_held(lift)
+        if alive_pid or held:
             # A live pid proves a process, not a capture. This used to return
             # CAPTURING right here, skipping every check below - so a logger
             # silent for an hour, or (now that the pid file is written before
@@ -317,7 +333,11 @@ def check(lift, procs):
             notes.append(
                 "process not visible from this shell (a capture started by the "
                 "scheduled task hides its command line), but capture_lift_%d.pid "
-                "names pid %d and that process is alive" % (lift, alive_pid))
+                "names pid %d and that process is alive" % (lift, alive_pid)
+                if alive_pid else
+                "process not visible from this shell and capture_lift_%d.pid is "
+                "missing or empty, but capture_lift_%d.lock is held: a logger "
+                "owns this lift" % (lift, lift))
         else:
             # Last resort. A logger from before pid files existed leaves
             # neither a readable command line nor a pid file, but a log line
@@ -326,11 +346,11 @@ def check(lift, procs):
             # is built to avoid.
             if age is not None and age <= STALE_SECS:
                 return "CAPTURING?", notes + [
-                    "no visible process and no pid file, but the log was written "
+                    "no visible process and no live pid file, but the log was written "
                     "%.0fs ago - something is capturing this lift and this tool "
                     "cannot say what. Restart it to get a pid file." % age]
             return "STOPPED", notes + ["no log_lift.py process is running for this lift"]
-    notes.insert(0, "pid %d  %s" % (proc["pid"], proc["port"] or (
+    notes.insert(0, "pid %s  %s" % (proc["pid"] or "?", proc["port"] or (
         "port not visible" if proc.get("hidden") else "auto")))
     if proc["port"] is not None and proc["port"] != s["port"]:
         notes.append("!! process is on %s but the session header says %s -- the "
@@ -349,6 +369,12 @@ def check(lift, procs):
         # is no longer a pass, and falls through to STALE.
         return "SEARCHING", notes + ["looking for its board by identity: "
                                      + (s["last_search"] or "")]
+    if s["last_marker"] == "busy" and (age is None or age <= BUSY_STALE_SECS):
+        # Waiting for a port another program holds - typically a search
+        # probing it at boot. Not recording, not wedged either.
+        return "WAITING", notes + ["its port is held by another program; it "
+                                   "waits up to 120 s, then gives up: "
+                                   + (s["last_busy"] or "")]
     if age is not None and age > STALE_SECS:
         return "STALE", notes + ["process alive but nothing written for %.0fs "
                                  "(a live board beacons every 30s)" % age]

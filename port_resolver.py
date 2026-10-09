@@ -50,7 +50,13 @@ def probe(port, secs=PROBE_S):
         ser = serial.Serial(port, BAUD, timeout=0.5)
     except serial.SerialException as e:
         txt = str(e)
-        if "PermissionError" in txt or "Access is denied" in txt:
+        # winerror 5 only: Python maps 22 and 31 to PermissionError as well,
+        # and 31 is the half-bound CH340 of CLAUDE.md 7.1, which no capture
+        # holds and only a replug cures (the same test as log_lift.port_busy).
+        if "None, 31)" in txt:
+            return {"port": port, "state": "half-bound",
+                    "note": "the CH340 came up half-bound (CLAUDE.md 7.1) - unplug and replug it"}
+        if re.search(r"Error\(13, .*, None, 5\)", txt) or "Access is denied" in txt:
             return {"port": port, "state": "claimed",
                     "note": "a capture is recording on this port"}
         if "FileNotFoundError" in txt or "cannot find" in txt:
