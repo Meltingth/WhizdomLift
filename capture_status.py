@@ -36,6 +36,16 @@ DEFAULT_LIFTS = [1, 2, 3, 5]
 # the lift's (CLAUDE.md 6.3 -- an empty log is not evidence either way).
 STALE_SECS = 90
 
+# One search pass writes one line, and holds each free port up to ~35 s while
+# it listens for a beacon: five free ports is under three minutes a pass.
+SEARCH_STALE_SECS = 600
+
+# How much later than its pid file a process may have been created and still be
+# the file's writer - the clock is corrected from the network seconds after
+# boot, which is when loggers start. Same number as log_lift.py and
+# start_captures.ps1.
+PID_REUSE_SLACK_S = 300
+
 DATA = re.compile(r"^(\d\d:\d\d:\d\d)\.\d\d\d\s+(\d+)\s+([0-9A-Fa-f]{13})")
 HEAD = re.compile(r"^===== capture started (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)"
                   r"\s+lift=(\S+)\s+port=(\S+)")
@@ -179,27 +189,71 @@ def pid_alive(lift):
     try:
         with open(path, encoding="utf-8") as fh:
             pid = fh.read().strip()
+        # read after the content: a file rewritten in between is judged by a
+        # time at least as new as the pid it holds
+        written = os.path.getmtime(path)
     except OSError:
         return None
     if not pid.isdigit():
         return None
+    # A logger holding its lift's lock (log_lift.py, since 9 Oct 2026) is
+    # alive, and it wrote this pid file right after taking the lock.
+    if lift_lock_held(lift):
+        return int(pid)
     # Windows reuses pid numbers, so a pid file left behind by a reboot can
     # name an unrelated python.exe. time.monotonic() counts from boot on
     # Windows, so this is the boot instant without asking WMI for it.
     boot = time.time() - time.monotonic()
-    try:
-        if os.path.getmtime(path) < boot:
-            return None
-    except OSError:
+    if written < boot:
         return None
-    ps = ("(Get-CimInstance Win32_Process -Filter 'ProcessId=%s' "
-          "-ErrorAction SilentlyContinue).Name" % pid)
+    # Name and creation time together. Numbers are reused while the machine
+    # runs as well: a logger killed outright leaves its pid file, and a python
+    # started later can inherit the number. The writer existed when it wrote
+    # the file, so a process created well after that write is somebody else -
+    # the same rule and slack as start_captures.ps1, so the two never disagree.
+    ps = ("$p = Get-CimInstance Win32_Process -Filter 'ProcessId=%s' "
+          "-ErrorAction SilentlyContinue; if ($p) { $c = ''; "
+          "if ($p.CreationDate) { $c = [DateTimeOffset]::new($p.CreationDate)"
+          ".ToUnixTimeSeconds() }; $p.Name + '|' + $c }" % pid)
     try:
         out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
                              capture_output=True, text=True, timeout=60).stdout
     except (OSError, subprocess.SubprocessError):
         return None
-    return int(pid) if out.strip().lower() == "python.exe" else None
+    name, _, created = out.strip().partition("|")
+    if name.lower() != "python.exe":
+        return None
+    if created.isdigit() and int(created) > written + PID_REUSE_SLACK_S:
+        return None
+    return int(pid)
+
+
+def lift_lock_held(lift):
+    """True if a logger holds capture_lift_<n>.lock - i.e. one is alive.
+
+    False also when nobody holds it, which does NOT mean no logger: one from
+    before the lock holds none. Takes the lock for an instant when it is free;
+    a starting logger retries for five seconds, so the two cannot trip each
+    other.
+    """
+    try:
+        import msvcrt
+    except ImportError:
+        return False
+    try:
+        fd = os.open("capture_lift_%d.lock" % lift, os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return True
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        return False
+    finally:
+        os.close(fd)
 
 
 def check(lift, procs):
@@ -254,21 +308,30 @@ def check(lift, procs):
         # command line does not.
         alive_pid = pid_alive(lift)
         if alive_pid:
-            return "CAPTURING", notes + [
+            # A live pid proves a process, not a capture. This used to return
+            # CAPTURING right here, skipping every check below - so a logger
+            # silent for an hour, or (now that the pid file is written before
+            # the search) one still looking for its board, read as healthy.
+            # It is judged by its log like any visible logger.
+            proc = {"pid": alive_pid, "port": None, "hidden": True}
+            notes.append(
                 "process not visible from this shell (a capture started by the "
                 "scheduled task hides its command line), but capture_lift_%d.pid "
-                "names pid %d and that process is alive" % (lift, alive_pid)]
-        # Last resort. A logger from before pid files existed leaves neither a
-        # readable command line nor a pid file, but a log line one second old
-        # is not the log of a stopped capture. Saying STOPPED next to "last
-        # line 0s ago" is the contradiction this file is built to avoid.
-        if age is not None and age <= STALE_SECS:
-            return "CAPTURING?", notes + [
-                "no visible process and no pid file, but the log was written "
-                "%.0fs ago - something is capturing this lift and this tool "
-                "cannot say what. Restart it to get a pid file." % age]
-        return "STOPPED", notes + ["no log_lift.py process is running for this lift"]
-    notes.insert(0, "pid %d  %s" % (proc["pid"], proc["port"] or "auto"))
+                "names pid %d and that process is alive" % (lift, alive_pid))
+        else:
+            # Last resort. A logger from before pid files existed leaves
+            # neither a readable command line nor a pid file, but a log line
+            # one second old is not the log of a stopped capture. Saying
+            # STOPPED next to "last line 0s ago" is the contradiction this file
+            # is built to avoid.
+            if age is not None and age <= STALE_SECS:
+                return "CAPTURING?", notes + [
+                    "no visible process and no pid file, but the log was written "
+                    "%.0fs ago - something is capturing this lift and this tool "
+                    "cannot say what. Restart it to get a pid file." % age]
+            return "STOPPED", notes + ["no log_lift.py process is running for this lift"]
+    notes.insert(0, "pid %d  %s" % (proc["pid"], proc["port"] or (
+        "port not visible" if proc.get("hidden") else "auto")))
     if proc["port"] is not None and proc["port"] != s["port"]:
         notes.append("!! process is on %s but the session header says %s -- the "
                      "log was reopened elsewhere" % (proc["port"], s["port"]))
@@ -277,12 +340,16 @@ def check(lift, procs):
         notes.append("!! the newest session in the log is marked stopped, yet a "
                      "process is running -- it is writing somewhere else")
         bad = True
+    if s["last_marker"] == "search" and (age is None or age <= SEARCH_STALE_SECS):
+        # --follow holds each port for ~35s while it listens for an identity,
+        # so a capture mid-search is working, not wedged - but it is not
+        # recording either, however recent its last search line is. A logger
+        # started with "auto" writes one of these per pass from the moment
+        # its session opens. A pass that has not ended in SEARCH_STALE_SECS
+        # is no longer a pass, and falls through to STALE.
+        return "SEARCHING", notes + ["looking for its board by identity: "
+                                     + (s["last_search"] or "")]
     if age is not None and age > STALE_SECS:
-        if s["last_marker"] == "search":
-            # --follow holds each port for ~35s while it listens for an
-            # identity, so a capture mid-search is working, not wedged.
-            return "SEARCHING", notes + ["looking for its board by identity: "
-                                         + (s["last_search"] or "")]
         return "STALE", notes + ["process alive but nothing written for %.0fs "
                                  "(a live board beacons every 30s)" % age]
     return ("DEGRADED" if bad else "CAPTURING"), notes

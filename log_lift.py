@@ -151,6 +151,19 @@ class WrongBoard(Exception):
 
 IDENT_S = 35.0          # must exceed the board's 30s identity beacon
 
+# How long a port that another program holds is waited out before the first
+# arm. On 9 Oct 2026 the launcher started Lift 1 searching ("auto") four
+# seconds before Lift 3 on COM21. The search opened COM21 to listen for its
+# beacon - up to IDENT_S - and Lift 3 met "Access is denied" three times in six
+# seconds, gave up, and lost the port to a probe that let go of it moments
+# later. A busy port is not a wrong port: lesson 6.12's fail-fast is for a
+# port that does not exist, and that case still fails after three tries.
+BUSY_WAIT_S = 120.0
+
+# A starting logger retries the per-lift lock this long before deciding that
+# another logger owns the lift.
+LOCK_WAIT_S = 5.0
+
 
 def open_quiet(port, baud=BAUD, timeout=0.5):
     """Open a port with DTR and RTS already low.
@@ -198,7 +211,7 @@ def identify(port, secs=IDENT_S):
         ser = open_quiet(port)
     except (serial.SerialException, OSError) as e:
         txt = str(e)
-        if "PermissionError" in txt or "Access is denied" in txt:
+        if port_busy(e):
             return "claimed", None
         if "FileNotFoundError" in txt or "cannot find" in txt:
             return "gone", None
@@ -274,6 +287,228 @@ def reacquire(lift, log=None, probe=identify):
         return matches[0]
     print("\n  Lift %s is not on any port yet (%s)" % (lift, summary))
     return None
+
+
+def port_busy(err):
+    """True when an open failed because another program holds the port.
+
+    Windows refuses an exclusively-held port with ERROR_ACCESS_DENIED (5), a
+    vanished one with FileNotFoundError. Matching "PermissionError" alone is
+    not enough: Python maps winerror 22 and 31 to PermissionError too, and 31
+    is the half-bound CH340 of CLAUDE.md 7.1 - "Cannot configure port ...
+    PermissionError(13, 'A device attached to the system is not functioning.',
+    None, 31)" - a fault that needs a replug, not a wait. pyserial embeds the
+    repr, whose trailing winerror number reads the same in every Windows
+    language; the English text is only a fallback.
+    """
+    txt = str(err)
+    return (re.search(r"Error\(13, .*, None, 5\)", txt) is not None
+            or "Access is denied" in txt)
+
+
+def arm_failure_hint(err):
+    """Something more useful than a guess, for the faults that have a known cure."""
+    if "None, 31)" in str(err):
+        return ("  The CH340 came up half-bound (CLAUDE.md 7.1): unplug the "
+                "dongle and plug it back in.")
+    return ("  Is the IODebug sketch loaded on this board?\n"
+            "  Is another program holding the port?")
+
+
+# ------------------------------------------------------- one logger per lift
+# A second logger on a lift used to overwrite the first one's pid file, fail on
+# the port the first one holds, and exit - leaving the file naming a dead pid.
+# The live capture then looked STOPPED to every tool, and the watchdog started
+# another doomed logger every 15 minutes (capture_without_logon.md, P5).
+#
+# The lock is what settles "is a logger alive for this lift": the OS releases
+# it the instant its holder dies, however it dies, so it cannot go stale the
+# way a file can. The pid file stays as it was - the watchdog and
+# capture_status read it - but only the lock holder ever writes it.
+_lock_fd = None
+_lock_problem = None      # why this logger runs WITHOUT the lock, if it does
+_pidfile_written = None
+
+
+def take_lift_lock(path, wait=LOCK_WAIT_S):
+    """Hold a byte-range lock on `path` for the life of this process.
+
+    Returns True when this process now owns the lift, False when another
+    process holds the lock. Non-Windows hosts have no msvcrt and get True:
+    nothing here runs on one, and refusing to capture there would be worse.
+
+    A lock file that cannot be opened at all (read-only attribute, an ACL, a
+    backup tool holding it) also gets True, with the reason kept in
+    _lock_problem for the log: refusing would stop this lift being captured
+    on every start until somebody fixed a file, and a capture without the
+    duplicate guard is still a capture - the pid-file check below remains.
+    """
+    global _lock_fd, _lock_problem
+    try:
+        import msvcrt
+    except ImportError:
+        return True
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT)
+    except OSError as e:
+        _lock_problem = f"cannot open {os.path.basename(path)}: {e}"
+        return True
+    end = time.time() + wait
+    while True:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            _lock_fd = fd          # kept open on purpose: closing it unlocks
+            return True
+        except OSError:
+            if time.time() >= end:
+                os.close(fd)
+                return False
+            time.sleep(0.25)
+
+
+def live_python_since(pid):
+    """Creation time (epoch seconds) of `pid` if it is a live python process.
+
+    None when it is gone, is not python, or cannot be asked. Uses
+    PROCESS_QUERY_LIMITED_INFORMATION, which a process may be granted over a
+    higher-integrity process of the same user - the case of a logger the
+    Scheduled Task started (CLAUDE.md 6.19, cause 3).
+    """
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    k32.QueryFullProcessImageNameW.argtypes = (
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
+    k32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    h = k32.OpenProcess(0x1000, False, pid)        # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    try:
+        code = wintypes.DWORD()
+        if not k32.GetExitCodeProcess(h, ctypes.byref(code)) or code.value != 259:
+            return None                            # 259 = STILL_ACTIVE
+        name = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(name))
+        if not k32.QueryFullProcessImageNameW(h, 0, name, ctypes.byref(size)):
+            return None
+        if os.path.basename(name.value).lower() not in ("python.exe", "pythonw.exe"):
+            return None
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not k32.GetProcessTimes(h, *(ctypes.byref(t) for t in times)):
+            return None
+        ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+        return ticks / 1e7 - 11644473600.0        # FILETIME (1601, 100 ns) -> epoch
+    finally:
+        k32.CloseHandle(h)
+
+
+# How much later than the pid file's mtime a process may have been created and
+# still count as the file's writer. The writer existed before it wrote, so in a
+# steady clock the answer is "not at all" - but the clock is not steady at boot,
+# when Windows corrects it from the network seconds after the loggers start,
+# and a backward step there must not make a live logger look like a stranger
+# that inherited its number. Real reuse comes much later than this.
+PID_REUSE_SLACK_S = 300.0
+
+
+def pidfile_names_live_logger(path):
+    """The pid in `path` if it still names the python process that wrote it.
+
+    Windows reuses pid numbers, so "a live python.exe has that pid" is not
+    enough: the writer existed when the file was written, so a process created
+    well AFTER the file's mtime is somebody else that inherited the number.
+    The content is read before the mtime, so a file rewritten in between is
+    judged by an mtime at least as new as the pid it holds.
+    """
+    try:
+        with open(path, encoding="utf-8") as fh:
+            txt = fh.read().strip()
+        written = os.path.getmtime(path)
+    except OSError:
+        return None
+    if not txt.isdigit() or int(txt) == os.getpid():
+        return None
+    since = live_python_since(int(txt))
+    if since is None or since > written + PID_REUSE_SLACK_S:
+        return None
+    return int(txt)
+
+
+def claim_lift(lift, folder):
+    """Become the one logger for `lift`, or stop without touching anything.
+
+    Order matters: lock first, then the pid file. A logger that cannot have
+    the lift exits having written nothing - not the pid file, not a line of
+    the capture log, which the live logger is appending to.
+    """
+    global _pidfile_written
+    pidfile = os.path.join(folder, f"capture_lift_{lift}.pid")
+    if not take_lift_lock(os.path.join(folder, f"capture_lift_{lift}.lock")):
+        raise SystemExit(
+            f"NOT STARTING - another logger already owns Lift {lift} "
+            f"(capture_lift_{lift}.lock is held).\n"
+            f"  Two loggers on one lift is the corruption CLAUDE.md 6.8 exists "
+            f"to prevent; the running one is left alone.")
+    # A logger started before this lock existed holds no lock but does leave
+    # a pid file. Until every capture has been restarted on this code, that
+    # file is the only sign of it.
+    other = pidfile_names_live_logger(pidfile)
+    if other:
+        raise SystemExit(
+            f"NOT STARTING - {os.path.basename(pidfile)} names pid {other}, a "
+            f"live python that predates the file: a logger for Lift {lift} "
+            f"from before the per-lift lock.\n"
+            f"  If that pid is not a capture, delete the pid file and start "
+            f"again.")
+    try:
+        with open(pidfile, "w", encoding="utf-8") as fh:
+            fh.write(str(os.getpid()))
+        _pidfile_written = pidfile
+    except OSError:
+        pass
+
+
+def release_pidfile():
+    """Remove the pid file on the way out - if it is still ours."""
+    path = _pidfile_written
+    if not path:
+        return
+    try:
+        with open(path, encoding="utf-8") as fh:
+            mine = fh.read().strip() == str(os.getpid())
+        if mine:
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def record_exit(reason):
+    """Leave one dated line saying why this process ended.
+
+    A logger is started with its window hidden, so whatever it prints on the
+    way out - "NOT STARTING ...", "never managed to arm ...", a traceback - is
+    lost, and several of those exits happen before it may write a line to the
+    capture log (a refused logger must not: the live one is appending to it).
+    The launcher reads this file back, and quotes it only when the pid in it is
+    the pid it started; a process killed from outside cannot write it at all,
+    which is itself the answer to "exited or killed?".
+    """
+    if not LIFT:
+        return
+    path = os.path.join(os.path.dirname(os.path.abspath(LOG)), f"capture_lift_{LIFT}.exit")
+    text = " | ".join(l.strip() for l in str(reason).splitlines() if l.strip())
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} pid={os.getpid()} {text}\n")
+    except OSError:
+        pass
 
 
 def listen_check(ser, seconds=75.0, want_lift=None):
@@ -365,22 +600,36 @@ def arm(ser):
 
 def main():
     global PORT                      # --follow may move this capture's port
+    check_owner()
+
+    # Become THE logger for this lift before doing anything visible. Leave a
+    # PID behind: a capture started by the Scheduled Task reports an EMPTY
+    # command line to any query from an ordinary shell, so the watchdog cannot
+    # recognise it and would start a second logger on the same lift - the
+    # corruption 6.8 exists to prevent. Process EXISTENCE is visible even when
+    # the command line is not, so the pid is the identity that survives the
+    # privilege boundary. It is written before the search below, so a logger
+    # still looking for its board is visible too, and removed on every way out
+    # (see release_pidfile) so a dead logger does not leave its pid standing.
+    if LIFT:
+        claim_lift(LIFT, os.path.dirname(os.path.abspath(LOG)))
+
     # Every logger shares this file, so starting five at once has five of them
     # racing between the exists() and the remove(). The loser used to die at
     # startup with FileNotFoundError - and a capture that never starts is the
-    # failure this whole file is built to avoid.
+    # failure this whole file is built to avoid. After claim_lift, so a logger
+    # refused the lift does not cancel a stop somebody else asked for.
     try:
         os.remove(STOP)
     except FileNotFoundError:
         pass
 
-    check_owner()
-
     # Fail loudly on a port that does not exist. The reconnect loop below is
     # meant for a USB link that drops mid-capture; letting a typo'd port fall
     # into it produces a process that looks alive for hours and records nothing.
     available = [p.device for p in list_ports.comports()]
-    if PORT == "AUTO" or (FOLLOW and PORT not in available):
+    search_first = PORT == "AUTO" or (FOLLOW and PORT not in available)
+    if search_first:
         # Under --follow the COM number is a handle, not an identity, so a
         # missing one is not a reason to refuse to start: ask the boards who
         # they are instead. This is also what survives a PC reboot, where
@@ -391,47 +640,51 @@ def main():
                 "knows how to find a lift by the identity it announces.")
         if not LIFT:
             raise SystemExit("--follow needs a lift number to search for.")
-        print(f"searching for Lift {LIFT} by identity "
-              f"(~{IDENT_S:.0f}s per port, transmitting nothing)")
-        found = None
-        while found is None:
-            if os.path.exists(STOP):
-                raise SystemExit("STOP_CAPTURE exists - not starting.")
-            found = reacquire(LIFT)
-            if found is None:
-                time.sleep(3)
-        print(f"  Lift {LIFT} is on {found}")
-        PORT = found
     elif PORT not in available:
         raise SystemExit(
             f"{PORT} is not present.\n"
             f"  ports available now: {', '.join(available) if available else '(none)'}\n"
             f"  check the USB cable, then rerun with the right port,\n"
             f"  or add --follow to let this capture find Lift {LIFT} itself.")
-    # Leave a PID behind. A capture started by the Scheduled Task reports an
-    # EMPTY command line to any query from an ordinary shell, so the watchdog
-    # cannot recognise it and would start a second logger on the same lift -
-    # the corruption 6.8 exists to prevent. Process EXISTENCE is visible even
-    # when the command line is not, so the pid is the identity that survives
-    # the privilege boundary. Best effort: a stale file is handled by checking
-    # that the pid is alive, not by trusting the file.
-    PIDFILE = os.path.join(os.path.dirname(os.path.abspath(LOG)),
-                           f"capture_lift_{LIFT}.pid") if LIFT else None
-    if PIDFILE:
-        try:
-            with open(PIDFILE, "w", encoding="utf-8") as fh:
-                fh.write(str(os.getpid()))
-        except OSError:
-            pass
 
     log = open(LOG, "a", encoding="utf-8", buffering=1)   # line buffered
     if OWNER:
         log.write(f"{OWNER}\n")
     log.write(f"\n===== capture started {datetime.now():%Y-%m-%d %H:%M:%S}"
               f"  lift={LIFT or '?'}  port={PORT} =====\n")
+    if _lock_problem:
+        log.write(f"--- WARNING running without the per-lift lock ({_lock_problem}) - "
+                  f"a second logger on this lift is not prevented "
+                  f"{datetime.now():%H:%M:%S} ---\n")
     print(f"{lift_label(LIFT) if LIFT else '(unnamed lift)'} on {PORT}")
     print(f"logging to {LOG}")
     print(f"stop by creating {STOP}\n")
+
+    if search_first:
+        # The session opens BEFORE the search, and every pass is written into
+        # it, exactly as a search after a lost link already is. On 9 Oct Lift
+        # 1 searched like this for twelve minutes and left no line anywhere:
+        # its log showed the session before the reboot, and nothing could say
+        # whether it was looking, wedged or dead. Its pid file exists from the
+        # start now too, so a search is "alive, searching" - not STOPPED (which
+        # invites a second logger) and not CAPTURING (which it is not yet).
+        print(f"searching for Lift {LIFT} by identity "
+              f"(~{IDENT_S:.0f}s per port, transmitting nothing)")
+        found = None
+        while found is None:
+            if os.path.exists(STOP):
+                log.write(f"===== capture stopped {datetime.now():%Y-%m-%d %H:%M:%S}, "
+                          f"still searching, 0 changes =====" + chr(10))
+                log.close()
+                raise SystemExit("STOP_CAPTURE exists - not starting.")
+            found = reacquire(LIFT, log)
+            if found is None:
+                time.sleep(3)
+        print(f"  Lift {LIFT} is on {found}")
+        if found != PORT:
+            log.write(f"--- rebound to {found} (was {PORT}) "
+                      f"{datetime.now():%H:%M:%S} ---" + chr(10))
+        PORT = found
 
     changes = 0
     started = time.time()
@@ -445,6 +698,7 @@ def main():
     last_wall = 0.0       # PC clock at that sample, to compare against
     armed_once = False    # has a capture ever actually started on this port?
     first_fails = 0
+    busy_since = None     # when the port was first found held, before any arm
     force_scan = False    # a foreign board answered here; do not retry this port
     HEARTBEAT_S = 60      # ask the board to restate itself this often
 
@@ -470,6 +724,8 @@ def main():
 
             if ser is None:
                 ser = open_quiet(PORT)
+                busy_since = None      # it opened: any busy spell is over, and
+                                       # a later one gets the full BUSY_WAIT_S
                 if LISTEN_ONLY:
                     listen_check(ser, want_lift=LIFT)
                 else:
@@ -654,13 +910,39 @@ def main():
             time.sleep(1)
 
         except (serial.SerialException, OSError, ValueError) as e:
-            log.write(f"--- link lost {datetime.now():%H:%M:%S}: {e} ---\n")
             try:
                 if ser:
                     ser.close()
             except Exception:
                 pass
             ser = None
+            # A port somebody else holds, before this capture has ever armed:
+            # most likely an identity search probing it for up to IDENT_S (the
+            # 9 Oct Lift 3 failure, see BUSY_WAIT_S). Wait that out rather than
+            # spending the three tries on it, at a jittered interval so the
+            # retries cannot fall into step with a search that keeps coming
+            # back. One line on the way in and one on giving up - not one per
+            # retry - and a port held for good still ends in a loud exit.
+            if not armed_once and port_busy(e):
+                now = time.time()
+                if busy_since is None:
+                    busy_since = now
+                    log.write(f"--- link lost {datetime.now():%H:%M:%S}: {e} ---\n")
+                    log.write(f"--- {PORT} is held by another program - waiting up "
+                              f"to {BUSY_WAIT_S:.0f}s for it "
+                              f"{datetime.now():%H:%M:%S} ---\n")
+                elif now - busy_since >= BUSY_WAIT_S:
+                    log.write(f"--- link lost {datetime.now():%H:%M:%S}: {e} ---\n")
+                    raise SystemExit(
+                        f"\n{PORT} stayed held by another program for "
+                        f"{now - busy_since:.0f}s: {e}\n"
+                        f"  Is another capture recording on it? "
+                        f"python capture_status.py says which lift is where.")
+                print(f"\n  {PORT} is busy - waiting for it "
+                      f"({now - busy_since:.0f}/{BUSY_WAIT_S:.0f}s)")
+                time.sleep(random.uniform(1.0, 2.5))
+                continue
+            log.write(f"--- link lost {datetime.now():%H:%M:%S}: {e} ---\n")
             # Retry forever only once a capture has actually worked - that is
             # the USB-glitch case worth surviving. Failing before the first
             # successful arm means something is wrong with the setup, and
@@ -670,8 +952,7 @@ def main():
                 if first_fails >= 3:
                     raise SystemExit(
                         f"\nNever managed to arm {PORT} after 3 tries: {e}\n"
-                        f"  Is the IODebug sketch loaded on this board?\n"
-                        f"  Is another program holding the port?")
+                        + arm_failure_hint(e))
                 print(f"\n  cannot arm {PORT} ({e}) - retry {first_fails}/3")
             else:
                 print(f"\n  link lost ({e}) - retrying in 3 s")
@@ -684,11 +965,7 @@ def main():
               f"{changes} changes in {mins:.1f} min, "
               f"{rejects} rejected =====" + chr(10))
     log.close()
-    if PIDFILE:
-        try:
-            os.remove(PIDFILE)
-        except OSError:
-            pass
+    release_pidfile()
     print(f"\n\nstopped: {changes} state changes over {mins:.1f} minutes")
     if rejects:
         pct = 100 * rejects / max(changes + rejects, 1)
@@ -700,5 +977,21 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+        record_exit("stopped: STOP_CAPTURE")
     except KeyboardInterrupt:
         print("\ninterrupted")
+        record_exit("interrupted")
+    except SystemExit as e:
+        record_exit(e.code if isinstance(e.code, str) else "exit code %s" % e.code)
+        raise
+    except BaseException as e:
+        record_exit("crashed: %s: %s" % (type(e).__name__, e))
+        raise
+    finally:
+        # Every SystemExit above - "never managed to arm", a busy port given
+        # up on, a wrong board without --follow - used to skip the pid removal
+        # at the end of main() and leave a dead pid standing (P5). A process
+        # that is killed outright still cannot run this; its pid then names a
+        # dead process, which every reader checks for, and its lock is
+        # released by the OS.
+        release_pidfile()

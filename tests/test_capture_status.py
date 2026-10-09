@@ -65,6 +65,10 @@ CASES = [
                                       dict(rebind_to="COM9"), HERE, "DEGRADED"),
     ("mid-search, quiet for minutes", dict(searching=True, last_age=400),
                                       HERE, "SEARCHING"),
+    # a fresh search line is still not a recording capture
+    ("mid-search, line seconds ago",  dict(searching=True), HERE, "SEARCHING"),
+    ("search line, then silence",     dict(searching=True, last_age=900),
+                                      HERE, "STALE"),
     ("saw a foreign board, then followed",
                                       dict(wrong_board="2", rebind_to="COM9"),
                                       MOVED, "CAPTURING"),
@@ -90,6 +94,81 @@ for must in ("followed its board 1 time", "rebound to COM9", "foreign board"):
     ok = must in joined
     fails += 0 if ok else 1
     print("%-4s report mentions %r" % ("ok" if ok else "FAIL", must))
+
+# --- a logger the Scheduled Task started: command line hidden, pid file live --
+# This branch used to answer CAPTURING on the pid alone, before looking at the
+# log at all.
+real_pid_alive = cs.pid_alive
+cs.pid_alive = lambda lift: 4242
+for name, kw, want in [
+    ("hidden process, healthy log",       dict(), "CAPTURING"),
+    ("hidden process, silent for 10 min", dict(last_age=600), "STALE"),
+    ("hidden process, still searching",   dict(searching=True), "SEARCHING"),
+    ("hidden process, no beacon",         dict(beacon=None), "DEGRADED"),
+]:
+    write(1, **kw)
+    got, notes = cs.check(1, {})
+    ok = got == want
+    fails += 0 if ok else 1
+    print("%-4s %-38s want %-10s got %-10s" % ("ok" if ok else "FAIL", name,
+                                               want, got))
+    if not ok:
+        for n in notes:
+            print("        " + n)
+cs.pid_alive = real_pid_alive
+
+# --- pid_alive: a reused pid is not the logger that wrote the file -----------
+# Real process, real pid file. The writer of a pid file existed when it wrote
+# it, so a process created after the file's mtime has only inherited the
+# number - start_captures.ps1 applies the same rule.
+import subprocess
+import time
+sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+try:
+    time.sleep(0.5)
+    with open("capture_lift_1.pid", "w", encoding="utf-8") as fh:
+        fh.write(str(sleeper.pid))
+    # 900 s: past PID_REUSE_SLACK_S (300), the allowance for the clock being
+    # corrected after boot; 200 s: inside it, still taken as the writer
+    for name, back, want in [
+        ("pid file written after the process started", 0, sleeper.pid),
+        ("process 200 s newer than its pid file: clock slack", 200, sleeper.pid),
+        ("process 900 s newer than its pid file: reused pid", 900, None),
+    ]:
+        if back:
+            t = time.time() - back
+            os.utime("capture_lift_1.pid", (t, t))
+        got = cs.pid_alive(1)
+        ok = got == want
+        fails += 0 if ok else 1
+        print("%-4s %-52s want %-6s got %s" % ("ok" if ok else "FAIL", name, want, got))
+    # A held lock settles it, whatever the times say: a logger is alive.
+    holder = subprocess.Popen([sys.executable, "-c",
+        "import msvcrt, os, sys, time; fd = os.open('capture_lift_1.lock', os.O_RDWR | os.O_CREAT); "
+        "msvcrt.locking(fd, msvcrt.LK_NBLCK, 1); print('held', flush=True); time.sleep(60)"],
+        stdout=subprocess.PIPE, text=True)
+    try:
+        holder.stdout.readline()
+        got = cs.pid_alive(1)
+        ok = got == sleeper.pid
+        fails += 0 if ok else 1
+        print("%-4s %-52s want %-6s got %s" % ("ok" if ok else "FAIL",
+              "lock held: alive even with a 900 s-old pid file", sleeper.pid, got))
+    finally:
+        holder.kill()
+        holder.wait()
+    got = cs.lift_lock_held(1)
+    fails += 0 if got is False else 1
+    print("%-4s %-52s want %-6s got %s" % ("ok" if got is False else "FAIL",
+          "lock released by its dead holder", False, got))
+finally:
+    sleeper.kill()
+    sleeper.wait()
+    os.remove("capture_lift_1.pid")
+    try:
+        os.remove("capture_lift_1.lock")
+    except OSError:
+        pass
 
 print("\n%d failure(s)" % fails)
 sys.exit(1 if fails else 0)

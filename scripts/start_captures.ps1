@@ -184,23 +184,91 @@ try {
     # dead captures and the watchdog left them dead. A pid either exists or it
     # does not.
     $bootTime = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+
+    # Since 9 Oct 2026 a logger holds a byte-range lock on capture_lift_<n>.lock
+    # for its whole life, and the OS drops it the moment the process dies.
+    # $true: a logger owns the lift. $false: nobody holds it - which does NOT
+    # mean no logger: one started before the lock existed holds none. $null: no
+    # lock file, or it cannot be opened. So only $true is ever acted on. The
+    # probe takes the lock for an instant when it is free; a starting logger
+    # retries for five seconds, so the two cannot trip each other.
+    function Test-LiftLockHeld([string] $lift) {
+        $f = Join-Path $root ("capture_lift_{0}.lock" -f $lift)
+        if (-not (Test-Path -LiteralPath $f)) { return $null }
+        try {
+            $fs = New-Object IO.FileStream($f, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
+        } catch { return $null }
+        try {
+            try { $fs.Lock(0, 1) } catch [System.IO.IOException] { return $true }
+            $fs.Unlock(0, 1)
+            return $false
+        } finally { $fs.Dispose() }
+    }
+
+    # How much later than its pid file a process may have been created and
+    # still be the file's writer: the clock is corrected from the network
+    # seconds after boot, which is exactly when loggers start. log_lift.py and
+    # capture_status.py use the same number, so the three never disagree.
+    $pidReuseSlack = 300
+
     function Test-PidAlive([string] $lift) {
+        # A logger holding the lift's lock is alive, whatever its pid file says
+        # and however the clock has moved - and its pid file is never deleted.
+        if ((Test-LiftLockHeld $lift) -eq $true) { return $true }
         $f = Join-Path $root ("capture_lift_{0}.pid" -f $lift)
-        if (-not (Test-Path -LiteralPath $f)) { return $false }
+        $item = Get-Item -LiteralPath $f -ErrorAction SilentlyContinue
+        if (-not $item) { return $false }
         # A pid file written before the last boot names a pid from a machine
         # that no longer exists. Windows reuses pid numbers freely, so an
         # unrelated python.exe can land on it and the watchdog would then skip
         # that lift forever - silently, which is this project's whole failure
         # mode. Anything older than the boot is deleted rather than trusted.
-        if ((Get-Item -LiteralPath $f).LastWriteTime -lt $script:bootTime) {
+        if ($item.LastWriteTime -lt $script:bootTime) {
             Say ("lift $lift has a pid file from before the last boot - discarding it")
             Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue
             return $false
         }
-        $id = (Get-Content -LiteralPath $f -Raw).Trim()
+        # The pid first, then the write time: a file rewritten in between is
+        # then judged by a time at least as new as the pid it holds. (Read the
+        # other way round, an old time paired with a new logger's pid made a
+        # live logger look like a reused number.) An empty file - a logger
+        # killed between creating and writing it - used to throw here and end
+        # the whole run.
+        $raw = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
+        $item = Get-Item -LiteralPath $f -ErrorAction SilentlyContinue
+        if ($null -eq $raw -or -not $item) { return $false }
+        $id = $raw.Trim()
+        $written = $item.LastWriteTime
         if ($id -notmatch '^\d+$') { return $false }
         $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue
-        return ($null -ne $proc -and $proc.Name -eq 'python.exe')
+        if ($null -eq $proc -or $proc.Name -ne 'python.exe') { return $false }
+        # Pid numbers are reused while the machine runs, too: a logger killed
+        # outright cannot remove its pid file, and a python started later can
+        # land on the number. The logger that wrote the file existed when it
+        # wrote it, so a process CREATED well after that write is somebody else.
+        if ($proc.CreationDate -and $proc.CreationDate -gt $written.AddSeconds($pidReuseSlack)) {
+            Say ("lift $lift's pid file names pid $id, a python started after the file was written - a reused pid, discarding it")
+            # Only the exact file that was judged: same pid, same write time.
+            $again = Get-Item -LiteralPath $f -ErrorAction SilentlyContinue
+            if ($again -and $again.LastWriteTime -eq $written -and
+                ((Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue) -match "^\s*$id\s*$")) {
+                Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue
+            }
+            return $false
+        }
+        return $true
+    }
+
+    # Why a logger this run started has already exited, in its own words:
+    # log_lift.py writes capture_lift_<n>.exit on every way out, with its pid.
+    # Quoted only when that pid is the one started here, so another process's
+    # reason is never passed off as this one's. No record at all means the
+    # process never reached Python's exit handling - killed from outside.
+    function Get-ExitReason([string] $lift, $procId) {
+        $f = Join-Path $root ("capture_lift_{0}.exit" -f $lift)
+        $t = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
+        if ($t -and $procId -and $t -match ("^\S+ \S+ pid={0} (.*)" -f $procId)) { return $Matches[1].Trim() }
+        return $null
     }
 
     $missing = @()
@@ -244,8 +312,8 @@ try {
         Say ('port scan failed (' + $_.Exception.Message + ') - every lift will start with auto')
     }
 
-    foreach ($lift in $missing) {
-        $port = if ($map.ContainsKey("$lift")) { $map["$lift"] } else { 'auto' }
+    $startedPid = @{}
+    function Start-Logger([string] $lift, [string] $port) {
         # not $args: that is an automatic variable in PowerShell
         $procArgs = @('log_lift.py', $port, "$lift", '--listen', '--follow')
         # Start-Process is enough. An earlier version used Win32_Process.Create
@@ -257,10 +325,54 @@ try {
             $p = Start-Process -FilePath $Python -ArgumentList $procArgs `
                                -WorkingDirectory $root -WindowStyle Hidden -PassThru
             Say ("lift $lift started on $port as pid $($p.Id)")
+            $script:startedPid["$lift"] = $p.Id
         } catch {
             Say ("lift $lift FAILED to start on ${port}: " + $_.Exception.Message)
         }
-        Start-Sleep -Seconds 2      # let each claim its port before the next looks
+    }
+
+    # Lifts with a known port first; searches only once those hold their ports.
+    # On 9 Oct 2026 this loop started Lift 1 as "auto" four seconds before Lift
+    # 3 on COM21. Lift 1's search opened COM21 to listen for a beacon, Lift 3
+    # met "Access is denied" three times, gave up, and was gone 12 seconds
+    # later. A search reads a port a logger already holds as "claimed" and
+    # leaves it alone - so the order alone closes the race on this side.
+    # (log_lift.py also waits out a busy port now, for whatever order misses.)
+    $fixed  = @($missing | Where-Object { $map.ContainsKey("$_") })
+    $search = @($missing | Where-Object { -not $map.ContainsKey("$_") })
+    foreach ($lift in $fixed) {
+        Start-Logger $lift $map["$lift"]
+        Start-Sleep -Seconds 2
+    }
+    if ($search.Count -and $startedPid.Count) {
+        # A logger writes its pid file a moment before it opens its port, so
+        # waiting for each one's pid file (plus two seconds) is waiting until
+        # its open has been tried. That is all this can see from outside: a
+        # logger that found its port busy is waiting it out by now, and one
+        # that died is no longer worth waiting for. Python can take many
+        # seconds to start straight after a boot, which is when this matters.
+        $deadline = (Get-Date).AddSeconds(60)
+        do {
+            $pending = @($startedPid.Keys | Where-Object {
+                $own = $startedPid[$_]
+                $pf  = Join-Path $root ("capture_lift_{0}.pid" -f $_)
+                $mine  = (Get-Content -LiteralPath $pf -Raw -ErrorAction SilentlyContinue) -match "^\s*$own\s*$"
+                $alive = $null -ne (Get-Process -Id $own -ErrorAction SilentlyContinue)
+                $alive -and -not $mine
+            })
+            if (-not $pending.Count) { break }
+            Start-Sleep -Milliseconds 500
+        } while ((Get-Date) -lt $deadline)
+        Start-Sleep -Seconds 2
+        $died = @($startedPid.Keys | Where-Object { $null -eq (Get-Process -Id $startedPid[$_] -ErrorAction SilentlyContinue) })
+        Say ('known-port loggers claimed their lifts before the search started: ' +
+             $(if ($pending.Count) { 'NO - lift ' + ($pending -join ',') + ' wrote no pid file in 60 s, searching anyway' }
+               else { 'yes' }) +
+             $(if ($died.Count) { ' (already exited: lift ' + ($died -join ',') + ')' } else { '' }))
+    }
+    foreach ($lift in $search) {
+        Start-Logger $lift 'auto'
+        Start-Sleep -Seconds 2
     }
 
     # Did the processes this run started actually survive the run? A Scheduled
@@ -273,7 +385,26 @@ try {
     Say ('8s later - alive: ' + $(if ($alive) { $alive -join ',' } else { 'none' }) +
          '  gone: ' + $(if ($dead) { $dead -join ',' } else { 'none' }))
     if ($dead.Count) {
-        Say 'WARNING processes started by this run are already gone - they are being killed, not failing to start'
+        # This used to say, for every death, that they were "being killed,
+        # not failing to start". On 9 Oct Lift 3 had in fact failed to start -
+        # its own log said so - and the launcher asserted the opposite. Each
+        # logger now leaves its reason with its pid; a process killed from
+        # outside cannot, and that absence is the one case the old text fits.
+        $killed = @()
+        foreach ($l in $dead) {
+            $why = Get-ExitReason $l $startedPid["$l"]
+            if ($why) { Say ("  lift $l exited: " + $why) }
+            else {
+                Say ("  lift $l left no exit record - killed from outside, or it died before Python could run")
+                $killed += $l
+            }
+        }
+        if ($killed.Count) {
+            Say ('WARNING processes started by this run are already gone without a word (lift ' + ($killed -join ',') +
+                 ') - they are being killed, not failing to start')
+        } else {
+            Say 'WARNING processes started by this run are already gone - each one''s own reason is above'
+        }
     }
     Say '--- run end ---'
 } catch {

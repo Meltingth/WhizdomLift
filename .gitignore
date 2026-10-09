@@ -35,5 +35,14 @@ STOP_CAPTURE
 # watchdog would then believe that lift is already being captured and skip it.
 capture_lift_*.pid
 
+# Per-lift lock a running logger holds open (log_lift.py claim_lift). The
+# lock lives in the OS, not in the file - the file is an empty handle that
+# every start recreates, and means nothing on another machine.
+capture_lift_*.lock
+
+# Why the last logger for a lift exited, for the launcher to quote (one line,
+# overwritten by every exit). Live process state, like the pid file.
+capture_lift_*.exit
+
 # (vendor/, capture_launcher.log and the diagnostic outputs used to be ignored;
 # they are work products and are now published.)
