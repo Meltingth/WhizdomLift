@@ -55,12 +55,15 @@ $LogPath = Join-Path $root 'capture_launcher.log'
 function Say([string] $msg) {
     $line = '{0}  {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $msg
     Write-Host $msg
-    # Retried: while another launcher has the file open for its own line,
-    # Add-Content fails - and with two launchers running together about 85% of
-    # the lines used to vanish into the empty catch, which is this log's whole
-    # reason to exist (6.19). Two seconds of retries, then give up quietly.
+    # With two launchers running together, about 85% of their lines used to
+    # vanish into an empty catch - and this log is the whole record of what a
+    # run did (6.19). Retrying Add-Content did not help: on Windows PowerShell
+    # 5.1 a failed Add-Content keeps its handle open until garbage collection,
+    # so every retry inside the window failed as well. AppendAllText opens,
+    # writes and closes deterministically, and then a retry can succeed.
+    $utf8 = New-Object Text.UTF8Encoding $false
     for ($i = 0; $i -lt 40; $i++) {
-        try { Add-Content -Path $LogPath -Value $line -Encoding UTF8 -ErrorAction Stop; return } catch { Start-Sleep -Milliseconds 50 }
+        try { [IO.File]::AppendAllText($LogPath, $line + "`r`n", $utf8); return } catch { Start-Sleep -Milliseconds 50 }
     }
 }
 
@@ -247,7 +250,8 @@ try {
         if ((Test-LiftLockHeld $lift) -eq $true) { return $true }
         $f = Join-Path $root ("capture_lift_{0}.pid" -f $lift)
         $item = Get-Item -LiteralPath $f -ErrorAction SilentlyContinue
-        if (-not $item) { return $false }
+        # FileInfo loads its times lazily: a file gone by then reads 1601-01-01.
+        if (-not $item -or $item.LastWriteTime.Year -lt 2000) { return $false }
         # A pid file written before the last boot names a pid from a machine
         # that no longer exists. Windows reuses pid numbers freely, so an
         # unrelated python.exe can land on it and the watchdog would then skip
@@ -266,7 +270,7 @@ try {
         # the whole run.
         $raw = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
         $item = Get-Item -LiteralPath $f -ErrorAction SilentlyContinue
-        if ($null -eq $raw -or -not $item) { return $false }
+        if ($null -eq $raw -or -not $item -or $item.LastWriteTime.Year -lt 2000) { return $false }
         $id = $raw.Trim()
         $written = $item.LastWriteTime
         if ($id -notmatch '^\d+$') { return $false }
@@ -432,25 +436,32 @@ try {
         # logger now leaves its reason with its pid, from its imports onward;
         # a process killed from outside cannot. Report what is known, and
         # assert nothing beyond it.
-        $silent = @()
+        $silent = @(); $explained = @(); $never = @()
         foreach ($l in $dead) {
             if (-not $startedPid.ContainsKey("$l")) {
                 Say ("  lift $l was never started (the FAILED line above says why)")
+                $never += $l
                 continue
             }
             $why = Get-ExitReason $l $startedPid["$l"] $startedAt["$l"]
-            if ($why) { Say ("  lift $l exited: " + $why) }
+            if ($why) { Say ("  lift $l exited: " + $why); $explained += $l }
             else {
-                Say ("  lift $l (pid " + $startedPid["$l"] + ") left no exit record - killed from outside, or it died " +
-                     "before Python could write one; run it by hand to see")
+                Say ("  lift $l (pid " + $startedPid["$l"] + ") left no exit record - killed from outside, or it " +
+                     "failed before Python could record anything (log_lift.py not compiling, the interpreter " +
+                     "itself); run it by hand to see")
                 $silent += $l
             }
         }
         if ($silent.Count) {
             Say ('WARNING processes started by this run are already gone without leaving a reason (lift ' +
-                 ($silent -join ',') + ') - most likely killed from outside')
-        } else {
-            Say 'WARNING processes started by this run are already gone - each one''s own reason is above'
+                 ($silent -join ',') + ') - killed from outside, or failed before Python started')
+        }
+        if ($explained.Count) {
+            Say ('WARNING processes started by this run are already gone (lift ' + ($explained -join ',') +
+                 ') - each one''s own reason is above')
+        }
+        if ($never.Count) {
+            Say ('WARNING lift ' + ($never -join ',') + ' could not be started at all - see the FAILED line above')
         }
     }
     Say '--- run end ---'

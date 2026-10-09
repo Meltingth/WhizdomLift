@@ -64,22 +64,32 @@ def probe(port, secs=PROBE_S):
                     "note": "the port no longer exists"}
         return {"port": port, "state": "error", "note": txt[:90]}
 
-    ser.dtr = False
-    ser.rts = False
-    time.sleep(0.2)
-    ser.reset_input_buffer()
     raw = bytearray()
-    end = time.time() + secs
-    while time.time() < end:
-        raw += ser.read(512)
-        # Stop as soon as the board has named itself. Waiting out the full
-        # window is only needed to call a port *unidentified*; an identified
-        # one is settled the moment its beacon lands. Only complete lines
-        # count, so a beacon cut off mid-number is never read as an answer.
-        done = raw[:raw.rfind(b"\n") + 1].decode("utf-8", "replace")
-        if any(m and m.group(3) for m in (FW.search(l) for l in done.splitlines())):
-            break
-    ser.close()
+    try:
+        ser.dtr = False
+        ser.rts = False
+        time.sleep(0.2)
+        ser.reset_input_buffer()
+        end = time.time() + secs
+        while time.time() < end:
+            raw += ser.read(512)
+            # Stop as soon as the board has named itself. Waiting out the full
+            # window is only needed to call a port *unidentified*; an identified
+            # one is settled the moment its beacon lands. Only complete lines
+            # count, so a beacon cut off mid-number is never read as an answer.
+            done = raw[:raw.rfind(b"\n") + 1].decode("utf-8", "replace")
+            if any(m and m.group(3) for m in (FW.search(l) for l in done.splitlines())):
+                break
+    except (serial.SerialException, OSError) as e:
+        # A port that opens and then fails its reads (a device pulled or
+        # flapping) is one bad port. Raised from here it ended the whole scan,
+        # and the launcher then started every missing lift as "auto".
+        return {"port": port, "state": "error", "note": "read failed: " + str(e)[:80]}
+    finally:
+        try:
+            ser.close()
+        except Exception:
+            pass
 
     lines = [l.strip() for l in raw.decode("utf-8", "replace").splitlines()
              if l.strip()]

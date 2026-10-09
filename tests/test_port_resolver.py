@@ -74,6 +74,36 @@ check("half a beacon is not an answer; the whole line is",
       r["state"] == "identified" and r["lift"] == "5" and took >= 1.1,
       "%.2fs" % took)
 
+# 2b. a port that opens and then fails its reads is one bad port, not the end
+#     of the scan (it used to raise out of probe() and the launcher then
+#     started every missing lift as "auto")
+class ReadFails(FakeSerial):
+    def read(self, n):
+        raise pr.serial.SerialException(
+            "ClearCommError failed (PermissionError(13, 'Access is denied.', None, 5))")
+
+real = pr.serial.Serial
+pr.serial.Serial = lambda *a, **k: ReadFails([])
+try:
+    r = pr.probe("COMX", secs=2)
+finally:
+    pr.serial.Serial = real
+check("a port whose reads fail reads as error, not a crash",
+      r["state"] == "error" and "read failed" in r.get("note", ""), str(r))
+
+# 2c. winerror 5 on open = held by a capture; winerror 31 = a half-bound CH340
+for code, text, want in [(5, "Access is denied.", "claimed"),
+                         (31, "A device attached to the system is not functioning.", "half-bound")]:
+    def refuse(*a, **k):
+        raise pr.serial.SerialException(
+            "could not open port 'COMX': PermissionError(13, '%s', None, %d)" % (text, code))
+    pr.serial.Serial = refuse
+    try:
+        r = pr.probe("COMX", secs=1)
+    finally:
+        pr.serial.Serial = real
+    check("open refused with winerror %d reads as %s" % (code, want), r["state"] == want, str(r))
+
 # 3. no identity -> still waits the full window before calling it
 r, took, _ = with_port([(0.2, b"ST 1000 FFFFFFF7F7FFF\n")], secs=2)
 check("a port that never names itself still gets the full window",

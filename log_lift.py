@@ -20,6 +20,7 @@ import random
 import re
 import sys
 import time
+import weakref
 from datetime import datetime
 
 # pyserial may live in the user profile, which a process started by the
@@ -39,8 +40,12 @@ def _record_import_failure(err):
     from the command line alone, since lift_decode may be what failed.
     """
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    if len(args) < 2 or not args[1].isdigit():
+    # Digits only ("9", "lift 9", "#9"). The A-E aliases live in lift_decode,
+    # which may be the import that failed; the launcher always passes digits.
+    lift = args[1].upper().replace("LIFT", "").replace("#", "").strip() if len(args) > 1 else ""
+    if not lift.isdigit():
         return
+    args[1] = lift
     folder = (os.path.dirname(os.path.abspath(args[2])) if len(args) > 2
               else os.path.dirname(os.path.abspath(__file__)))
     try:
@@ -261,6 +266,11 @@ def identify(port, secs=IDENT_S):
                     if m and m.group(1) != "0":
                         return "identified", m.group(1)
         return ("quiet" if buf else "silent"), None
+    except (serial.SerialException, OSError) as e:
+        # A port that opens but then fails its reads (a device pulled or
+        # flapping) is one bad port. Raised from here, it ended the whole
+        # search - and with it every logger searching at boot.
+        return "error", str(e)[:80]
     finally:
         try:
             ser.close()
@@ -274,7 +284,10 @@ def candidate_ports():
 
 
 SEARCH_LOG_EVERY_S = 60.0
-_search_logged = {}       # id(log) -> (last summary written, when)
+# log -> (last summary written, when). Keyed by the log object itself and held
+# weakly: keyed by id(log), a new log could inherit a freed one's number and
+# have its first search line suppressed.
+_search_logged = weakref.WeakKeyDictionary()
 
 
 def reacquire(lift, log=None, probe=identify):
@@ -314,14 +327,14 @@ def reacquire(lift, log=None, probe=identify):
     # log that is committed. Write when what was seen changes, when the search
     # ends, and otherwise once a minute so the search still reads as alive
     # (capture_status calls a search older than ten minutes STALE).
-    last = _search_logged.get(id(log))
+    last = _search_logged.get(log) if log is not None else None
     now = time.time()
     if log is not None and (matches or last is None or last[0] != summary
                             or now - last[1] >= SEARCH_LOG_EVERY_S):
         log.write("--- searching for Lift %s: %s %s ---%s"
                   % (lift, summary, datetime.now().strftime("%H:%M:%S"),
                      chr(10)))
-        _search_logged[id(log)] = (summary, now)
+        _search_logged[log] = (summary, now)
 
     if len(matches) > 1:
         raise SystemExit(
@@ -626,7 +639,10 @@ def listen_check(ser, seconds=75.0, want_lift=None):
                         # with it the search decides what to do instead.
                         raise WrongBoard(got)
                     print(f"  board confirms it is Lift {got}")
-                    return True
+                    # handed back so main() records it: the session then
+                    # carries its proof of identity from its first second,
+                    # not from the next beacon up to 30 s later
+                    return line.strip()
             if line.startswith("ST "):
                 seen_st = True
 
@@ -805,7 +821,9 @@ def main():
                 busy_since = None      # it opened: any busy spell is over, and
                                        # a later one gets the full BUSY_WAIT_S
                 if LISTEN_ONLY:
-                    listen_check(ser, want_lift=LIFT)
+                    confirmed = listen_check(ser, want_lift=LIFT)
+                    if isinstance(confirmed, str):
+                        log.write(f"--- {confirmed} {datetime.now():%H:%M:%S} ---" + chr(10))
                 else:
                     arm(ser)
                 armed_once = True

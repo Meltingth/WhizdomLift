@@ -423,6 +423,19 @@ check("S12 reads refused after a good open: three tries, then a loud exit",
       "Never managed to arm" in r_err
       and "held by another program" not in (read("capture_lift_9.log") or ""), r_err)
 
+# --- S14: a port whose reads fail does not end an "auto" search --------------
+# (it used to raise out of identify() and kill every searching logger)
+fresh(8)
+ports({"COM93": {"lift": "9", "fault": "read-denied"},
+       "COM81": {"lift": "8", "beacon_after": 1.0, "present_from": time.time() + 6}})
+w = logger("auto", "8", "--listen", "--follow")
+armed = wait_for(lambda: "listening (one-way)" in (read("capture_lift_8.log") or ""), 40)
+log_text = read("capture_lift_8.log") or ""
+check("S14 a read-failing port is passed over and the search finds its board",
+      armed and w.poll() is None and "COM93=error" in log_text and "rebound to COM81" in log_text,
+      (w.stderr.read() if w.poll() is not None else "") + log_text[-600:])
+stop_all([w])
+
 # --- S13: a logger that dies importing its modules still says why -----------
 fresh(9)
 open(os.path.join(WORK, "IMPORT_FAILS"), "w").close()

@@ -162,6 +162,10 @@ def read_session(path):
         elif "is held by another program - waiting" in body:
             s["last_busy"] = body
             s["last_marker"] = "busy"
+        elif body.startswith("listening") or body.startswith("armed"):
+            # the port is open and the board answered: whatever it was
+            # waiting for or searching for is over
+            s["last_marker"] = "listening"
     return s
 
 

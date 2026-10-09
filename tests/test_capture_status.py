@@ -14,7 +14,8 @@ os.chdir(tempfile.mkdtemp())
 
 def write(lift, *, start="2026-09-12 10:00:00", port="COM7", beacon=1,
           last_age=5, stopped=False, restarts=0, linklost=0,
-          rebind_to=None, wrong_board=None, searching=False, busy=False):
+          rebind_to=None, wrong_board=None, searching=False, busy=False,
+          listening_after=False):
     def t(age):
         return (datetime.now() - timedelta(seconds=age)).strftime("%H:%M:%S")
     L = ["# lift: %d" % lift, "",
@@ -36,6 +37,8 @@ def write(lift, *, start="2026-09-12 10:00:00", port="COM7", beacon=1,
     if busy:
         L.append("--- %s is held by another program - waiting up to 120s for it %s ---"
                  % (port, t(last_age)))
+    if listening_after:
+        L.append("--- listening (one-way) %s ---" % t(last_age))
     if rebind_to:
         L.append("--- rebound to %s (was %s) %s ---" % (rebind_to, port, t(last_age)))
         L.append("--- FW IODebug 1.2.2 2026-08-31 LIFT=%d %s ---" % (lift, t(last_age)))
@@ -75,6 +78,9 @@ CASES = [
     # waiting out a port another program holds, before the first arm
     ("waiting for a busy port",       dict(busy=True, last_age=100), HERE, "WAITING"),
     ("busy marker, then silence",     dict(busy=True, last_age=400), HERE, "STALE"),
+    # the wait ended: the port opened and the board answered
+    ("waited, then listening",        dict(busy=True, listening_after=True), HERE, "CAPTURING"),
+    ("searched, then listening",      dict(searching=True, listening_after=True), HERE, "CAPTURING"),
     ("saw a foreign board, then followed",
                                       dict(wrong_board="2", rebind_to="COM9"),
                                       MOVED, "CAPTURING"),
