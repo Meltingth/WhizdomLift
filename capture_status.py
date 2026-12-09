@@ -16,6 +16,11 @@ Why it prints the awkward numbers next to the reassuring ones: every bug in
 this project announced itself as a self-contradicting report (CLAUDE.md 6.15).
 A logger that is "running" while its log has not grown for an hour is exactly
 that shape, so both facts share a line.
+
+A capture can be alive and still record nothing useful. From 11 Nov 2026 11:46
+to 12 Nov 11:06 all six of Lift 3's position contacts read open (code 0, which
+no landing has) while its status contacts kept working - 23 hours of this tool
+saying CAPTURING. Position code 0 held for a minute now reads DEGRADED.
 """
 from __future__ import annotations
 
@@ -24,10 +29,11 @@ import re
 import subprocess
 import time
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lift_decode import lift_id           # A-E and 1-5 name the same lifts
+from lift_decode import POSITION_BITS, DIG_FIRST, ACTIVE_LOW, decode_floor
 
 DEFAULT_LIFTS = [1, 2, 3, 5]
 
@@ -35,6 +41,28 @@ DEFAULT_LIFTS = [1, 2, 3, 5]
 # car never moves, so silence longer than this is the logger's silence, not
 # the lift's (CLAUDE.md 6.3 -- an empty log is not evidence either way).
 STALE_SECS = 90
+
+# Log lines carry HH:MM:SS and no date (CLAUDE.md 6.18), so a line's age is
+# known only modulo a day from its stamp. The log file's modification time has
+# a date, and moves with every line because the logger writes line-buffered, so
+# it says how many whole days to add. MTIME_SLACK_S covers the stamp being cut
+# to the second; CLOCK_STEP_BACK_S lets the PC clock be corrected backwards a
+# little between two lines without that reading as a whole day going by.
+MTIME_SLACK_S = 60
+CLOCK_STEP_BACK_S = 300
+
+# Position code 0 means none of the six position contacts (D24-D29) is closed.
+# No landing has it - the table starts at 1 = B1 (CLAUDE.md 3.4, 6.6) - and
+# relays passing through it between floors hold it for 1-3 ms (6.13). Held for
+# a minute it is the position wiring, the cabinet's relay supply, or somebody
+# working on the cabinet (9.7).
+CODE0_SECS = 60
+# ...and a non-zero code inside such a run ends it only when it holds this
+# long: the project's per-pin debounce (6.11), against mains pickup on an
+# open wire (6.9). Measured in board ms, between consecutive rows.
+DEBOUNCE_MS = 250
+POS_MASK = sum(1 << (pin - DIG_FIRST) for pin in POSITION_BITS)
+POS_ALL_OPEN = POS_MASK if ACTIVE_LOW else 0
 
 # One search pass writes one line, and holds each free port up to ~35 s while
 # it listens for a beacon: five free ports is under three minutes a pass.
@@ -58,6 +86,8 @@ DATA = re.compile(r"^(\d\d:\d\d:\d\d)\.\d\d\d\s+(\d+)\s+([0-9A-Fa-f]{13})")
 HEAD = re.compile(r"^===== capture started (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)"
                   r"\s+lift=(\S+)\s+port=(\S+)")
 MARK = re.compile(r"^--- (.*) ---$")
+# "link lost HH:MM:SS: <error>" - the one marker whose stamp is not last
+LINK_LOST = re.compile(r"link lost (\d\d:\d\d:\d\d):")
 BEACON = re.compile(r"FW IODebug (\S+) (\S+) LIFT=(\d+)")
 # The first argument is usually a COM number but may be the literal "auto"
 # (--follow resolves it by identity), and the lift may be given as a letter.
@@ -92,12 +122,49 @@ def running():
     return found
 
 
+def _now():
+    """The current time - in one place, so the tests can move it."""
+    return datetime.now()
+
+
+def tod(clock):
+    """'HH:MM:SS' -> seconds since midnight, or None."""
+    try:
+        h, m, sec = (int(x) for x in clock.split(":"))
+    except (AttributeError, ValueError):
+        return None
+    return h * 3600 + m * 60 + sec
+
+
+def step(earlier, later):
+    """Seconds from one stamped line to the next one in the same log.
+
+    Lines are written in order, so a stamp lower than the one before it means
+    midnight passed - unless it is lower by only a few minutes, which is the PC
+    clock being corrected, not a day going by. A silence of a whole day between
+    two lines is invisible here (the next stamp reads like the same day); the
+    final silence, up to now, is measured against the file's mtime instead.
+    """
+    d = later - earlier
+    if d < 0:
+        d = 0 if d > -CLOCK_STEP_BACK_S else d + 86400
+    return d
+
+
+def ago(secs):
+    return "%.0fs" % secs if secs < 3600 else "%.1f h" % (secs / 3600.0)
+
+
 def read_session(path):
     """Facts about the newest capture session in this log file."""
     if not os.path.exists(path):
         return None
     with open(path, encoding="utf-8", errors="replace") as fh:
-        lines = fh.read().splitlines()
+        return parse_session(fh.read().splitlines())
+
+
+def parse_session(lines):
+    """Facts about the newest capture session in these log lines."""
     starts = [i for i, l in enumerate(lines)
               if l.startswith("===== capture started")]
     if not starts:
@@ -114,84 +181,189 @@ def read_session(path):
          # Without reading these back, this tool would call a logger that
          # correctly followed its board DEGRADED for being on the "wrong" port.
          "rebinds": [], "wrong_board": [], "last_search": None, "last_busy": None,
-         "last_marker": None}
+         "last_marker": None,
+         # last_clock is the newest sign of life. A logger whose link is lost
+         # writes "link lost HH:MM:SS: <error>" every 3 s: not life, but it
+         # keeps the file's mtime fresh, so its stamp (tail_clock) is what the
+         # mtime is compared with, and since_life carries the age back from it
+         # to the last sign of life.
+         "tail_clock": None, "since_life": 0,
+         # Whether the board was being heard at the end: data and beacons yes;
+         # a lost link, a search, a busy port or a foreign board no.
+         "observing": False,
+         # The position of the newest data row, and the current code-0 run:
+         # zero_secs is the time the board was heard to sit at code 0, from
+         # the run's first row (zero_since) to the newest stamped line - gaps
+         # of silence not counted, and zero_gap says one was skipped. zero_span
+         # is every step over the same lines, heard or not, to date the first
+         # row. Rows are written only on a change (plus a 60 s heartbeat), so a
+         # car stuck at code 0 leaves few rows and many beacons, and the
+         # beacons' stamps carry the clock across midnight.
+         "code": None, "closed": None, "zero_since": None, "zero_secs": None,
+         "zero_span": 0, "zero_gap": False, "zero_from_start": False}
+    prev = None                   # stamp of the last line, while a run is open
+    observing = False
+    pending = None                # board ms of a non-zero row inside a run
+    rows, last_ms, last_mask, last_row = 0, None, None, None
+
+    def clocked(clock, observes, life):
+        nonlocal prev, observing
+        if s["zero_secs"] is not None:
+            t = tod(clock)
+            d = step(prev, t)
+            s["zero_span"] += d           # heard or not: what dates the run
+            # Only an interval the board was heard through counts as code 0:
+            # a silence longer than a live board allows, or a stretch spent
+            # searching, is not something anybody saw.
+            if observing and d <= STALE_SECS:
+                s["zero_secs"] += d
+            elif d:
+                s["zero_gap"] = True
+            prev = t
+        if observes is not None:
+            observing = observes
+        if life:
+            s["last_clock"] = s["tail_clock"] = clock
+            s["since_life"] = 0
+        else:
+            if s["tail_clock"] is not None:
+                # A lost link writes a line every 3 s, so a wrapped step longer
+                # than a live board's silence is the PC clock pulled back, not
+                # a day going by (review round 2: it read 23.8 h for 33 s).
+                a, b = tod(s["tail_clock"]), tod(clock)
+                d = step(a, b)
+                s["since_life"] += 0 if b < a and d > STALE_SECS else d
+            s["tail_clock"] = clock
+
     for l in lines[i + 1:]:
         d = DATA.match(l)
         if d:
-            s["rows"] += 1
-            s["last_clock"], s["last_ms"] = d.group(1), int(d.group(2))
+            ms, mask = int(d.group(2)), int(d.group(3), 16)
+            zero = (mask & POS_MASK) == POS_ALL_OPEN
+            if pending is not None:
+                # A non-zero code inside a code-0 run ends it only if it held
+                # for DEBOUNCE_MS (CLAUDE.md 6.11, 9.6 rule 4): an open
+                # position wire picks up mains for 2-18 ms (6.9), and one such
+                # row used to restart the count every time.
+                if 0 <= ms - pending < DEBOUNCE_MS:
+                    if zero:
+                        pending = None          # a blip: the run goes on
+                else:
+                    pending = None
+                    s["zero_since"] = s["zero_secs"] = None
+            clock = d.group(1)
+            if s["zero_secs"] is not None or s["since_life"]:
+                clocked(clock, True, True)
+            else:                         # the common case, a million times a month
+                observing = True
+                s["last_clock"] = s["tail_clock"] = clock
+            if zero and s["zero_secs"] is None:
+                s["zero_since"], s["zero_secs"], s["zero_gap"] = clock, 0, False
+                s["zero_span"] = 0
+                s["zero_from_start"] = rows == 0
+                prev = tod(clock)
+            elif not zero and s["zero_secs"] is not None and pending is None:
+                pending = ms
+            rows += 1
+            last_ms, last_mask, last_row = ms, mask, l
             s["last_marker"] = "data"
             continue
         if l.startswith("===== capture stopped"):
             s["stopped"] = True
+            observing = False
             continue
         m = MARK.match(l)
         if not m:
             continue
         body = m.group(1)
-        # Every marker the logger writes ends in a wall-clock stamp. All of
-        # them count as signs of life -- a capture that is out searching for
-        # its board writes no data lines for minutes, and reading only data
-        # lines would call that frozen.
-        tail = body.split()[-1] if body.split() else ""
-        if re.fullmatch(r"\d\d:\d\d:\d\d", tail):
-            s["last_clock"] = tail
+        if body.startswith("link lost"):
+            s["link_lost"].append(body)
+            s["last_marker"] = "link lost"
+            lost = LINK_LOST.match(body)
+            if lost:
+                clocked(lost.group(1), False, False)
+            else:
+                observing = False
+            continue
         b = BEACON.search(body)
         if b:
             s["fw"] = b.group(1) + " " + b.group(2)
             s["beacon_lifts"].add(int(b.group(3)))
-            s["last_marker"] = "beacon"
-        elif body.startswith("board restarted"):
-            s["restarts"].append(body)
-            s["last_marker"] = "restart"
-        elif body.startswith("link lost"):
-            s["link_lost"].append(body)
-            s["last_marker"] = "link lost"
+            s["last_marker"], observes = "beacon", True
+        elif body.startswith("board restarted") or body.startswith("board clock wrapped"):
+            if body.startswith("board restarted"):
+                s["restarts"].append(body)
+            s["last_marker"], observes = "restart", True
         elif body.startswith("rebound to "):
+            # Written before the new port is opened and checked; the board
+            # counts as heard again from the confirmed beacon or "listening",
+            # not from here (the check can still fail after 75 s).
             s["rebinds"].append(body)
-            s["last_marker"] = "rebound"
+            s["last_marker"], observes = "rebound", None
             moved = re.match(r"rebound to (COM\d+)", body)
             if moved:
                 s["port"] = moved.group(1)   # where it is now, not where it began
         elif body.startswith("wrong board on "):
             s["wrong_board"].append(body)
-            s["last_marker"] = "wrong board"
+            s["last_marker"], observes = "wrong board", False
         elif body.startswith("searching for Lift"):
             s["last_search"] = body
-            s["last_marker"] = "search"
+            s["last_marker"], observes = "search", False
         elif "is held by another program - waiting" in body:
             s["last_busy"] = body
-            s["last_marker"] = "busy"
+            s["last_marker"], observes = "busy", False
         elif body.startswith("listening") or body.startswith("armed"):
             # the port is open and the board answered: whatever it was
             # waiting for or searching for is over
-            s["last_marker"] = "listening"
+            s["last_marker"], observes = "listening", True
+        else:
+            observes = None
+        # Every other marker the logger writes ends in a wall-clock stamp, and
+        # counts as a sign of life -- a capture that is out searching for its
+        # board writes no data lines for minutes, and reading only data lines
+        # would call that frozen.
+        tail = body.split()[-1] if body.split() else ""
+        if re.fullmatch(r"\d\d:\d\d:\d\d", tail):
+            clocked(tail, observes, True)
+        elif observes is not None:
+            observing = observes
+    if pending is not None:
+        # The newest row is a real position, however briefly seen so far.
+        s["zero_since"] = s["zero_secs"] = None
+    if last_mask is not None:
+        s["code"] = decode_floor(last_mask, POSITION_BITS)
+        s["closed"] = last_row[DATA.match(last_row).end():].strip() or "-"
+    s["rows"], s["last_ms"], s["observing"] = rows, last_ms, observing
     return s
 
 
-def secs_ago(clock):
-    """Seconds between a HH:MM:SS stamp and now.
-
-    The logs carry no date (CLAUDE.md 6.18), so this wraps at midnight: a gap
-    over 12 h is read as a clock that just crossed midnight rather than as a
-    20-hour-old line. So freshness cannot tell "a minute ago" from "exactly a
-    day ago" -- it is a liveness hint. The process table is the fact that
-    actually says whether a logger exists.
-    """
-    if not clock:
-        return None
+def written_ago(path, now=None):
+    """Seconds since the file was last written, or None if it cannot be read."""
     try:
-        h, m, sec = (int(x) for x in clock.split(":"))
-    except ValueError:
+        return (now or _now()).timestamp() - os.path.getmtime(path)
+    except OSError:
         return None
-    now = datetime.now()
-    delta = ((now.hour * 3600 + now.minute * 60 + now.second)
-             - (h * 3600 + m * 60 + sec))
-    if delta < -43200:
-        delta += 86400
-    elif delta > 43200:
-        delta -= 86400
-    return float(delta)
+
+
+def secs_ago(clock, written=None, now=None):
+    """Seconds since a line stamped HH:MM:SS was written.
+
+    The stamp has no date (CLAUDE.md 6.18), so on its own it gives the age
+    modulo a day. This used to fold every gap over 12 h into a negative one,
+    as if the clock had just crossed midnight - so a logger silent for 12-24 h
+    (a board in a cabinet whose power went off overnight) read as fresh and
+    was reported CAPTURING. A line cannot be from the future, and it is at
+    least as old as the file's last write (`written`, from the mtime, which has
+    a date): the smallest age that agrees with both is the answer. Negative
+    only when the PC clock was moved back after the line was written.
+    """
+    t = tod(clock)
+    if t is None:
+        return None
+    now = now or _now()
+    age = (now.hour * 3600 + now.minute * 60 + now.second) - t
+    floor = -CLOCK_STEP_BACK_S if written is None else written - MTIME_SLACK_S
+    return float(floor + (age - floor) % 86400)
 
 
 def pid_alive(lift):
@@ -276,17 +448,30 @@ def lift_lock_held(lift):
 def check(lift, procs):
     path = "capture_lift_%d.log" % lift
     proc = procs.get(lift_id(str(lift)))
+    # Taken before the log is read: a month-long session takes seconds to
+    # parse, and that used to be added to every age. A line written during the
+    # read can only make the newest stamp a little newer than this.
+    now = _now()
     s = read_session(path)
     if s is None:
         return "NO LOG", ["%s has no capture session in it" % path]
 
     bad = False
-    age = secs_ago(s["last_clock"])
-    age_txt = "never" if age is None else "%.0fs ago" % age
+    tail_age = secs_ago(s["tail_clock"], written_ago(path, now), now)
+    future = tail_age is not None and tail_age < -MTIME_SLACK_S
+    raw_tail = tail_age
+    if tail_age is not None:
+        tail_age = max(tail_age, 0.0)
+    # The newest sign of life: the newest line's age, plus any run of
+    # "link lost" lines written since the last real one.
+    age = None if s["last_clock"] is None or tail_age is None \
+        else tail_age + s["since_life"]
+    age_txt = "never" if age is None else ago(age) + " ago"
     span = ""
+    started = None
     try:
         started = datetime.strptime(s["start"], "%Y-%m-%d %H:%M:%S")
-        span = " (%.1f d)" % ((datetime.now() - started).total_seconds() / 86400)
+        span = " (%.1f d)" % ((now - started).total_seconds() / 86400)
     except ValueError:
         pass
 
@@ -294,10 +479,69 @@ def check(lift, procs):
         "session %s%s   port %s   rows %s   last line %s (%s)"
         % (s["start"], span, s["port"], format(s["rows"], ","),
            s["last_clock"] or "-", age_txt),
-        "firmware %s   board clock %.1f h   restarts %d   link lost %d"
+        "firmware %s   board clock %.1f h   restarts %d   link lost %d   "
+        "position code %s"
         % (s["fw"] or "no beacon seen", (s["last_ms"] or 0) / 3600000.0,
-           len(s["restarts"]), len(s["link_lost"])),
+           len(s["restarts"]), len(s["link_lost"]),
+           "-" if s["code"] is None else s["code"]),
     ]
+
+    if future:
+        notes.append("the newest line is stamped %s in the future: the PC clock "
+                     "was moved back after it was written" % ago(-raw_tail))
+
+    if s["zero_secs"] is not None and tail_age is not None:
+        # Live: the board is being heard right now, so the run reaches to now.
+        # Otherwise only what was heard counts - the last state before a
+        # silence is not "held" through it (CLAUDE.md 6.15 item 2).
+        live = (age is not None and age <= STALE_SECS and s["observing"]
+                and not s["stopped"])
+        held = s["zero_secs"] + (tail_age if live else 0)
+        if held >= CODE0_SECS:
+            # A live, beaconing logger with correct identity - every check
+            # below passes - while the one thing it is for, the floor, is gone.
+            why = []
+            if not live:
+                why.append("nothing heard from the board for the last %s"
+                           % ago(age if age is not None else tail_age)
+                           if age is None or age > STALE_SECS else
+                           "the board is not being heard (%s)"
+                           % ("session stopped" if s["stopped"] else s["last_marker"]))
+            if s["zero_gap"]:
+                why.append("time with nothing heard from the board is not counted")
+            if s["zero_from_start"]:
+                why.append("the session's first row was already code 0, so it "
+                           "may have begun earlier")
+            # The run's first row has a time and no date. Walking every stamp
+            # since it (zero_span) gives its date - unless the PC clock was
+            # stepped back inside the run, which reads as a day going by. So
+            # the walk only chooses among the dates the row can have: not
+            # before the session began, and at least the heard code-0 time
+            # before the newest line (give or take an hour of clock step).
+            # Review rounds 1 and 2 each broke one of these used alone.
+            tail_at = now - timedelta(seconds=tail_age)
+            est = tail_at - timedelta(seconds=s["zero_span"])
+            t0 = tod(s["zero_since"])
+            day = est.replace(hour=t0 // 3600, minute=t0 // 60 % 60,
+                              second=t0 % 60, microsecond=0)
+            cands = [day + timedelta(days=k) for k in (-1, 0, 1)]
+            hi = tail_at - timedelta(seconds=s["zero_secs"]) + timedelta(hours=1)
+            fits = [c for c in cands if c <= hi and
+                    (started is None or c >= started - timedelta(seconds=2))]
+            since = min(fits or cands, key=lambda c: abs(c - est))
+            notes.append(
+                "!! position code 0 for %s%s, since %s%s%s: none of the six "
+                "position contacts (D24-D29) is closed. No landing has code 0 "
+                "(B1 is 1): the position wiring or the cabinet's relay supply is "
+                "off, the car is at B1 with a dead VS2 wire, or somebody is "
+                "working on the cabinet (CLAUDE.md 9.7). Contacts closed %s: %s"
+                % ("at least " if why else "", ago(held),
+                   "before " if s["zero_from_start"] else "",
+                   since.strftime("%Y-%m-%d %H:%M:%S"),
+                   " (" + "; ".join(why) + ")" if why else "",
+                   "now" if live else "at the last row",
+                   "none" if s["closed"] in (None, "-") else s["closed"]))
+            bad = True
 
     wrong = s["beacon_lifts"] - {lift}
     if wrong:
@@ -351,8 +595,8 @@ def check(lift, procs):
             if age is not None and age <= STALE_SECS:
                 return "CAPTURING?", notes + [
                     "no visible process and no live pid file, but the log was written "
-                    "%.0fs ago - something is capturing this lift and this tool "
-                    "cannot say what. Restart it to get a pid file." % age]
+                    "%s ago - something is capturing this lift and this tool "
+                    "cannot say what. Restart it to get a pid file." % ago(age)]
             return "STOPPED", notes + ["no log_lift.py process is running for this lift"]
     notes.insert(0, "pid %s  %s" % (proc["pid"] or "?", proc["port"] or (
         "port not visible" if proc.get("hidden") else "auto")))
@@ -380,8 +624,12 @@ def check(lift, procs):
                                    "waits up to 120 s, then gives up: "
                                    + (s["last_busy"] or "")]
     if age is not None and age > STALE_SECS:
-        return "STALE", notes + ["process alive but nothing written for %.0fs "
-                                 "(a live board beacons every 30s)" % age]
+        if s["last_marker"] == "link lost":
+            return "STALE", notes + ["process alive but its link is lost: nothing "
+                                     "heard from the board for %s (it retries "
+                                     "every 3 s)" % ago(age)]
+        return "STALE", notes + ["process alive but nothing written for %s "
+                                 "(a live board beacons every 30s)" % ago(age)]
     return ("DEGRADED" if bad else "CAPTURING"), notes
 
 
