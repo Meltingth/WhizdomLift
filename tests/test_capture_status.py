@@ -296,7 +296,7 @@ case("code 0, then link lost and 40 min searching", N, N - H(1),
 case("already code 0 when the session began", N, N - M(5),
      [row(N - M(5) + S(2), 17)] + beacons(N - M(5) + S(30), N - S(10)),
      N - S(10), HERE, "DEGRADED", ("position code 0 for at least 298s",
-                                    "since before", "first row was already code 0"))
+                                    "since before", "first row already had no landing"))
 
 # the PC clock jumping inside a code-0 run must not add a day
 case("clock steps back 10 min inside a code-0 run", N, N - H(1),
@@ -320,6 +320,38 @@ case("link lost for a day and 30 s", N, lost_at - H(1),
      N - S(5), HERE, "STALE", ("its link is lost", "24.0 h"))
 case("newest line stamped in the future", N, N - H(1), [row(N + M(10), *F1)],
      N + M(10), HERE, "CAPTURING", ("stamped 600s in the future",))
+
+# --- codes 48-63: no landing either (the top is 47, Lift 5) ---------------
+# Relays pass through them between floors (31 -> 32 can show 63) for 1-3 ms;
+# across every log since August they appear ~60,000 times, never for a second.
+ALL6 = (24, 25, 26, 27, 28, 29)
+case("code 63 (all six closed) for 10 min", N, N - H(1),
+     [row(N - M(20), *F1), row(N - M(10), 17, *ALL6)] + beacons(N - M(10) + S(30), N - S(10)),
+     N - S(10), HERE, "DEGRADED", ("position code 63 for 600s", "all six position contacts"))
+case("code 55 (VS6 + VS7 closed) for 10 min", N, N - H(1),
+     [row(N - M(20), *F1), row(N - M(10), 17, 24, 25, 26, 28, 29)]
+     + beacons(N - M(10) + S(30), N - S(10)),
+     N - S(10), HERE, "DEGRADED", ("position code 55 for 600s", "VS6 and VS7"))
+case("63 for 2 ms between 31 and 32", N, N - H(1),
+     [row(N - M(5), 17, 24, 25, 26, 27, 28, ms=1000), row(N - M(5), 17, *ALL6, ms=1002),
+      row(N - M(5), 17, 29, ms=1003)] + beacons(N - M(5) + S(30), N - S(10)),
+     N - S(10), HERE, "CAPTURING")
+case("code 47, Lift 5's top landing, for 10 min", N, N - H(1),
+     [row(N - M(10), 17, 24, 25, 26, 27, 29)] + beacons(N - M(10) + S(30), N - S(10)),
+     N - S(10), HERE, "CAPTURING", (), ("!! position code",))
+case("code 0 for 5 min, then 63 for 5 min", N, N - H(1),
+     [row(N - M(20), *F1), row(N - M(10), 17, ms=1000)] + beacons(N - M(10) + S(30), N - M(5))
+     + [row(N - M(5), 17, *ALL6, ms=301000)] + beacons(N - M(5) + S(30), N - S(10)),
+     N - S(10), HERE, "DEGRADED", ("position code 63 for 600s",))
+blips63 = [row(t0 - M(5), *F1, ms=1000), row(t0, 17, *ALL6, ms=301000)]
+t = t0 + S(50)
+while t < N - S(20):
+    k = int((t - t0).total_seconds() * 1000) + 301000
+    blips63 += [row(t, 17, 29, ms=k), row(t, 17, *ALL6, ms=k + 2)]
+    blips63 += beacons(t + S(20), t + S(20))
+    t += S(50)
+case("code 63 for 2 h, with 2 ms dips to 32", N, N - H(3), blips63, t - S(30),
+     HERE, "DEGRADED", ("position code 63 for 2.0 h", "since 2026-12-10 08:46:00"))
 
 # --- review round 2 ---
 # The "since" date is what somebody uses to ask who was at the cabinet (9.7).

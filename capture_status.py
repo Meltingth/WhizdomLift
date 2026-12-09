@@ -20,7 +20,8 @@ that shape, so both facts share a line.
 A capture can be alive and still record nothing useful. From 11 Nov 2026 11:46
 to 12 Nov 11:06 all six of Lift 3's position contacts read open (code 0, which
 no landing has) while its status contacts kept working - 23 hours of this tool
-saying CAPTURING. Position code 0 held for a minute now reads DEGRADED.
+saying CAPTURING. A position code no landing has - 0, or 48-63 - held for a
+minute now reads DEGRADED.
 """
 from __future__ import annotations
 
@@ -51,18 +52,25 @@ STALE_SECS = 90
 MTIME_SLACK_S = 60
 CLOCK_STEP_BACK_S = 300
 
-# Position code 0 means none of the six position contacts (D24-D29) is closed.
-# No landing has it - the table starts at 1 = B1 (CLAUDE.md 3.4, 6.6) - and
-# relays passing through it between floors hold it for 1-3 ms (6.13). Held for
-# a minute it is the position wiring, the cabinet's relay supply, or somebody
-# working on the cabinet (9.7).
-CODE0_SECS = 60
-# ...and a non-zero code inside such a run ends it only when it holds this
-# long: the project's per-pin debounce (6.11), against mains pickup on an
+# Position codes no landing has. 0: none of the six position contacts (D24-D29)
+# is closed - the table starts at 1 = B1 (CLAUDE.md 3.4, 6.6). 48-63: VS6 and
+# VS7 closed together - the top landing is 47 (Lift 5; 46 on Lifts 1-3). Relays
+# pass through both kinds between floors (31 -> 32 can show 63) and hold them
+# for 1-3 ms (6.13): across every log since August, codes 48-63 appear ~60,000
+# times and never for as long as a second. Held for a minute it is the position
+# wiring, the cabinet's relay supply, or somebody working on the cabinet (9.7).
+NO_LANDING_SECS = 60
+TOP_CODE = 47
+# ...and a code with a landing, inside such a run, ends it only when it holds
+# this long: the project's per-pin debounce (6.11), against mains pickup on an
 # open wire (6.9). Measured in board ms, between consecutive rows.
 DEBOUNCE_MS = 250
 POS_MASK = sum(1 << (pin - DIG_FIRST) for pin in POSITION_BITS)
 POS_ALL_OPEN = POS_MASK if ACTIVE_LOW else 0
+# code >= 48 <=> the bits weighing 16 and 32 (VS6, VS7) are both closed
+HIGH_MASK = sum(1 << (pin - DIG_FIRST) for pin, idx in POSITION_BITS.items()
+                if idx in (4, 5))
+HIGH_CLOSED = 0 if ACTIVE_LOW else HIGH_MASK
 
 # One search pass writes one line, and holds each free port up to ~35 s while
 # it listens for a beacon: five free ports is under three minutes a pass.
@@ -191,34 +199,35 @@ def parse_session(lines):
          # Whether the board was being heard at the end: data and beacons yes;
          # a lost link, a search, a busy port or a foreign board no.
          "observing": False,
-         # The position of the newest data row, and the current code-0 run:
-         # zero_secs is the time the board was heard to sit at code 0, from
-         # the run's first row (zero_since) to the newest stamped line - gaps
-         # of silence not counted, and zero_gap says one was skipped. zero_span
+         # The position of the newest data row, and the current run of codes
+         # no landing has (0, 48-63 - "bad" below): bad_secs is the time the
+         # board was heard to sit at such a code, from
+         # the run's first row (bad_since) to the newest stamped line - gaps
+         # of silence not counted, and bad_gap says one was skipped. bad_span
          # is every step over the same lines, heard or not, to date the first
          # row. Rows are written only on a change (plus a 60 s heartbeat), so a
-         # car stuck at code 0 leaves few rows and many beacons, and the
+         # car stuck at a bad code leaves few rows and many beacons, and the
          # beacons' stamps carry the clock across midnight.
-         "code": None, "closed": None, "zero_since": None, "zero_secs": None,
-         "zero_span": 0, "zero_gap": False, "zero_from_start": False}
+         "code": None, "closed": None, "bad_since": None, "bad_secs": None,
+         "bad_span": 0, "bad_gap": False, "bad_from_start": False}
     prev = None                   # stamp of the last line, while a run is open
     observing = False
-    pending = None                # board ms of a non-zero row inside a run
+    pending = None                # board ms of a good row inside a bad run
     rows, last_ms, last_mask, last_row = 0, None, None, None
 
     def clocked(clock, observes, life):
         nonlocal prev, observing
-        if s["zero_secs"] is not None:
+        if s["bad_secs"] is not None:
             t = tod(clock)
             d = step(prev, t)
-            s["zero_span"] += d           # heard or not: what dates the run
-            # Only an interval the board was heard through counts as code 0:
+            s["bad_span"] += d           # heard or not: what dates the run
+            # Only an interval the board was heard through counts as bad:
             # a silence longer than a live board allows, or a stretch spent
             # searching, is not something anybody saw.
             if observing and d <= STALE_SECS:
-                s["zero_secs"] += d
+                s["bad_secs"] += d
             elif d:
-                s["zero_gap"] = True
+                s["bad_gap"] = True
             prev = t
         if observes is not None:
             observing = observes
@@ -239,30 +248,31 @@ def parse_session(lines):
         d = DATA.match(l)
         if d:
             ms, mask = int(d.group(2)), int(d.group(3), 16)
-            zero = (mask & POS_MASK) == POS_ALL_OPEN
+            bad = ((mask & POS_MASK) == POS_ALL_OPEN
+                   or (mask & HIGH_MASK) == HIGH_CLOSED)
             if pending is not None:
-                # A non-zero code inside a code-0 run ends it only if it held
+                # A code with a landing inside a bad run ends it only if it held
                 # for DEBOUNCE_MS (CLAUDE.md 6.11, 9.6 rule 4): an open
                 # position wire picks up mains for 2-18 ms (6.9), and one such
                 # row used to restart the count every time.
                 if 0 <= ms - pending < DEBOUNCE_MS:
-                    if zero:
+                    if bad:
                         pending = None          # a blip: the run goes on
                 else:
                     pending = None
-                    s["zero_since"] = s["zero_secs"] = None
+                    s["bad_since"] = s["bad_secs"] = None
             clock = d.group(1)
-            if s["zero_secs"] is not None or s["since_life"]:
+            if s["bad_secs"] is not None or s["since_life"]:
                 clocked(clock, True, True)
             else:                         # the common case, a million times a month
                 observing = True
                 s["last_clock"] = s["tail_clock"] = clock
-            if zero and s["zero_secs"] is None:
-                s["zero_since"], s["zero_secs"], s["zero_gap"] = clock, 0, False
-                s["zero_span"] = 0
-                s["zero_from_start"] = rows == 0
+            if bad and s["bad_secs"] is None:
+                s["bad_since"], s["bad_secs"], s["bad_gap"] = clock, 0, False
+                s["bad_span"] = 0
+                s["bad_from_start"] = rows == 0
                 prev = tod(clock)
-            elif not zero and s["zero_secs"] is not None and pending is None:
+            elif not bad and s["bad_secs"] is not None and pending is None:
                 pending = ms
             rows += 1
             last_ms, last_mask, last_row = ms, mask, l
@@ -329,7 +339,7 @@ def parse_session(lines):
             observing = observes
     if pending is not None:
         # The newest row is a real position, however briefly seen so far.
-        s["zero_since"] = s["zero_secs"] = None
+        s["bad_since"] = s["bad_secs"] = None
     if last_mask is not None:
         s["code"] = decode_floor(last_mask, POSITION_BITS)
         s["closed"] = last_row[DATA.match(last_row).end():].strip() or "-"
@@ -490,14 +500,14 @@ def check(lift, procs):
         notes.append("the newest line is stamped %s in the future: the PC clock "
                      "was moved back after it was written" % ago(-raw_tail))
 
-    if s["zero_secs"] is not None and tail_age is not None:
+    if s["bad_secs"] is not None and tail_age is not None:
         # Live: the board is being heard right now, so the run reaches to now.
         # Otherwise only what was heard counts - the last state before a
         # silence is not "held" through it (CLAUDE.md 6.15 item 2).
         live = (age is not None and age <= STALE_SECS and s["observing"]
                 and not s["stopped"])
-        held = s["zero_secs"] + (tail_age if live else 0)
-        if held >= CODE0_SECS:
+        held = s["bad_secs"] + (tail_age if live else 0)
+        if held >= NO_LANDING_SECS:
             # A live, beaconing logger with correct identity - every check
             # below passes - while the one thing it is for, the floor, is gone.
             why = []
@@ -507,38 +517,50 @@ def check(lift, procs):
                            if age is None or age > STALE_SECS else
                            "the board is not being heard (%s)"
                            % ("session stopped" if s["stopped"] else s["last_marker"]))
-            if s["zero_gap"]:
+            if s["bad_gap"]:
                 why.append("time with nothing heard from the board is not counted")
-            if s["zero_from_start"]:
-                why.append("the session's first row was already code 0, so it "
+            if s["bad_from_start"]:
+                why.append("the session's first row already had no landing, so it "
                            "may have begun earlier")
             # The run's first row has a time and no date. Walking every stamp
-            # since it (zero_span) gives its date - unless the PC clock was
+            # since it (bad_span) gives its date - unless the PC clock was
             # stepped back inside the run, which reads as a day going by. So
             # the walk only chooses among the dates the row can have: not
             # before the session began, and at least the heard code-0 time
             # before the newest line (give or take an hour of clock step).
             # Review rounds 1 and 2 each broke one of these used alone.
             tail_at = now - timedelta(seconds=tail_age)
-            est = tail_at - timedelta(seconds=s["zero_span"])
-            t0 = tod(s["zero_since"])
+            est = tail_at - timedelta(seconds=s["bad_span"])
+            t0 = tod(s["bad_since"])
             day = est.replace(hour=t0 // 3600, minute=t0 // 60 % 60,
                               second=t0 % 60, microsecond=0)
             cands = [day + timedelta(days=k) for k in (-1, 0, 1)]
-            hi = tail_at - timedelta(seconds=s["zero_secs"]) + timedelta(hours=1)
+            hi = tail_at - timedelta(seconds=s["bad_secs"]) + timedelta(hours=1)
             fits = [c for c in cands if c <= hi and
                     (started is None or c >= started - timedelta(seconds=2))]
             since = min(fits or cands, key=lambda c: abs(c - est))
+            if s["code"] == 0:
+                meaning = (
+                    "none of the six position contacts (D24-D29) is closed. No "
+                    "landing has code 0 (B1 is 1): the position wiring or the "
+                    "cabinet's relay supply is off, the car is at B1 with a dead "
+                    "VS2 wire, or somebody is working on the cabinet (CLAUDE.md 9.7)")
+            else:
+                meaning = (
+                    "%s. No landing has a code above %d (Lift 5's top; Lifts 1-3 "
+                    "stop at 46): a position wire is shorted to the common or to "
+                    "another wire, or somebody is working on the cabinet "
+                    "(CLAUDE.md 9.7)"
+                    % ("all six position contacts (D24-D29) are closed"
+                       if s["code"] == 63 else
+                       "VS6 and VS7 (D28, D29) are closed together", TOP_CODE))
             notes.append(
-                "!! position code 0 for %s%s, since %s%s%s: none of the six "
-                "position contacts (D24-D29) is closed. No landing has code 0 "
-                "(B1 is 1): the position wiring or the cabinet's relay supply is "
-                "off, the car is at B1 with a dead VS2 wire, or somebody is "
-                "working on the cabinet (CLAUDE.md 9.7). Contacts closed %s: %s"
-                % ("at least " if why else "", ago(held),
-                   "before " if s["zero_from_start"] else "",
+                "!! position code %d for %s%s, since %s%s%s: %s. Contacts closed "
+                "%s: %s"
+                % (s["code"], "at least " if why else "", ago(held),
+                   "before " if s["bad_from_start"] else "",
                    since.strftime("%Y-%m-%d %H:%M:%S"),
-                   " (" + "; ".join(why) + ")" if why else "",
+                   " (" + "; ".join(why) + ")" if why else "", meaning,
                    "now" if live else "at the last row",
                    "none" if s["closed"] in (None, "-") else s["closed"]))
             bad = True
