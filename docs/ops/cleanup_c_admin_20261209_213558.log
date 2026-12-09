@@ -1,0 +1,94 @@
+﻿**********************
+Windows PowerShell transcript start
+Start time: 20261209213558
+Username: DESKTOP-GCKFBE4\Administrator
+RunAs User: DESKTOP-GCKFBE4\Administrator
+Configuration Name: 
+Machine: DESKTOP-GCKFBE4 (Microsoft Windows NT 10.0.19045.0)
+Host Application: C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\WhizdomLift\docs\ops\2026-12-09_cleanup_c_admin.ps1
+Process ID: 12312
+PSVersion: 5.1.19041.4648
+PSEdition: Desktop
+PSCompatibleVersions: 1.0, 2.0, 3.0, 4.0, 5.0, 5.1.19041.4648
+BuildVersion: 10.0.19041.4648
+CLRVersion: 4.0.30319.42000
+WSManStackVersion: 3.0
+PSRemotingProtocolVersion: 2.3
+SerializationVersion: 1.1.0.1
+**********************
+C: free before: 13.46 GB
+
+== capture before (read-only)
+ok lift 1  CAPTURING
+ok lift 2  CAPTURING
+ok lift 3  CAPTURING
+ok lift 5  CAPTURING
+ALL CAPTURING
+
+== 1. hibernation off
+
+   OK - hiberfil.sys removed
+
+== 2. page file: C: fixed 256 MB, D: system managed (takes effect after reboot)
+New-CimInstance : Value out of range 
+At D:\WhizdomLift\docs\ops\2026-12-09_cleanup_c_admin.ps1:90 char:5
++     New-CimInstance -ClassName Win32_PageFileSetting -Property @{ Nam ...
++     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Win32_PageFileSetting:CimInstance) [New-CimInstance], CimException
+    + FullyQualifiedErrorId : HRESULT 0x8004102b,Microsoft.Management.Infrastructure.CimCmdlets.NewCimInstanceCommand
+New-CimInstance : Value out of range
+At D:\WhizdomLift\docs\ops\2026-12-09_cleanup_c_admin.ps1:90 char:5
++     New-CimInstance -ClassName Win32_PageFileSetting -Property @{ Nam ...
++     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Win32_PageFileSetting:CimInstance) [New-CimInstance], CimException
+    + FullyQualifiedErrorId : HRESULT 0x8004102b,Microsoft.Management.Infrastructure.CimCmdlets.NewCimInstanceCommand
+
+   automatic management: False
+   PagingFiles (registry): D:\pagefile.sys 0 0
+   CHECK - settings above are not as intended
+
+== 3. Docker Desktop + WSL
+
+   unregistering WSL distro docker-desktop
+   The operation completed successfully.
+
+
+   running: "C:\Program Files\Docker\Docker\Docker Desktop Installer.exe" uninstall --quiet
+   exit code 0
+   uninstalling WSL (no distro left)
+   Docker: CHECK - still installed (uninstall it from Settings > Apps) / WSL: OK - removed
+
+== 4. Visual Studio Build Tools 2019 + Windows 10 SDK
+   running: "C:\Program Files (x86)\Microsoft Visual Studio\Installer\setup.exe" uninstall --installPath "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools" --quiet --norestart
+   exit code 0
+   Build Tools: OK - removed / SDK: OK - removed
+
+== 5. Microsoft Copilot
+   running: "C:\Program Files (x86)\Microsoft\Copilot\Application\158.0.4370.61\Installer\copilot_setup.exe" --uninstall --mscopilot --channel=stable --system-level --verbose-logging --force-uninstall
+   exit code 19
+   OK - removed
+
+== capture after (read-only)
+ok lift 1  CAPTURING
+ok lift 2  CAPTURING
+ok lift 3  CAPTURING
+ok lift 5  CAPTURING
+ALL CAPTURING
+
+== SUMMARY
+   1 hibernation off        OK - hiberfil.sys removed
+   2 page file to D         CHECK - settings above are not as intended
+   3 Docker Desktop         CHECK - still installed (uninstall it from Settings > Apps)
+   3 WSL                    OK - removed
+   4 VS Build Tools 2019    OK - removed
+   4 Windows SDK            OK - removed
+   5 Copilot                OK - removed
+
+   C: free 13.46 GB -> 33.22 GB now (+19.76 GB). The page file move frees ~9 GB more after the reboot.
+
+   NEXT: reboot when convenient (capture returns by itself about a minute after the automatic sign-in).
+         Then ask Claude to check capture_status, the page file and free space.
+**********************
+Windows PowerShell transcript end
+End time: 20261209214144
+**********************
