@@ -67,8 +67,9 @@ log ของการรันแบบ elevated: `ssh_setup_20261211_004511.tx
 
 ## ค้างอยู่ / ให้เจ้าของตัดสินใจ
 
-- **Tailscale "Run unattended" ของ Gateway ยังปิด** — ถ้าไม่มีใคร logon ทาง SSH มาที่ Gateway จะใช้ไม่ได้
-  (ฝั่ง Dell เปิดแล้ว)
+- ~~Tailscale "Run unattended" ของ Gateway ยังปิด~~ — ✅ **เปิดแล้ว 11 ธ.ค. 01:20** ตามที่เจ้าของสั่ง
+  (`tailscale set --unattended=true`, อ่านกลับได้ `ForceDaemon: true`, ยังต่ออยู่ที่ IP เดิม, SSH ไป Dell ใช้ได้หลังเปลี่ยน)
+  ⇒ Gateway อยู่บน tailnet ต่อไปแม้ไม่มีใคร logon หรือหลังรีบูตก่อน logon
 - **sshd ของ Gateway เป็น OpenSSH 7.7 (ปี 2018)** และ Windows ค้างที่ build 19045.4651 ซึ่งเป็นระดับ patch
   ราวกลางปี 2024 — ความเสี่ยงต่ำเพราะรับได้แค่ IP ของ Dell ผ่าน tailnet และ key เท่านั้น แต่ควรรู้ไว้
 - **ค่าจริงของเครื่องในประวัติ git**: commit e70a463 ใส่ IP ของ Tailscale/LAN และ public key ของทั้งสองเครื่องไว้ใน
