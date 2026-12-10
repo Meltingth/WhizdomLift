@@ -1,0 +1,108 @@
+# Tests for the pure helpers of scripts/setup_ssh_tailscale.ps1 - no elevation, changes nothing.
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_setup_ssh_tailscale.ps1
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $here '..\scripts\setup_ssh_tailscale.ps1')     # helpers only: the script returns when dot-sourced
+$script:fails = 0; $script:count = 0
+function ok($cond, [string] $name, $got = '') {
+    $script:count++
+    if ($cond) { Write-Host "ok   $name" } else { $script:fails++; Write-Host "FAIL $name   $got" }
+}
+$R = '100.64.0.0/10'
+
+# --- addresses -------------------------------------------------------------
+ok ((ConvertTo-IPv4Number '100.64.0.0') -eq 1681915904) 'IPv4 to number'
+ok ($null -eq (ConvertTo-IPv4Number '100')) 'a bare number is not an address (IPAddress would read 0.0.0.100)'
+ok ($null -eq (ConvertTo-IPv4Number '1.2.3.256')) 'octet over 255 refused'
+ok ((Get-PrefixLength '255.192.0.0') -eq 10) 'dotted mask 255.192.0.0 = /10'
+ok ((Get-PrefixLength '10') -eq 10) 'prefix 10'
+ok ((Get-PrefixLength '255.255.255.255') -eq 32) 'host mask = /32'
+ok ($null -eq (Get-PrefixLength '255.0.255.0')) 'non-contiguous mask refused'
+foreach ($in in @('100.101.11.89', '100.91.122.61', '100.64.0.0', '100.127.255.255', '100.64.0.0/10',
+                  '100.64.0.0/255.192.0.0', '100.101.11.89/32', '100.101.11.89/255.255.255.255',
+                  '100.64.0.1-100.127.255.254')) {
+    ok (Test-InRange $in $R) "inside the tailnet: $in"
+}
+foreach ($out in @('Any', 'LocalSubnet', 'DNS', '*', '', '192.168.1.99', '100.63.255.255', '100.128.0.0',
+                   '100.0.0.0/8', '100.64.0.0/9', '0.0.0.0/0', '100.64.0.1-100.128.0.1', '100.127.0.0-100.64.0.0',
+                   'fd7a:115c:a1e0::1', '10.0.0.0/255.0.0.0', 'garbage')) {
+    ok (-not (Test-InRange $out $R)) "outside the tailnet: '$out'"
+}
+ok (Test-AllInRange @('100.91.122.61', '100.101.11.89') $R) 'all entries inside'
+ok (-not (Test-AllInRange @('100.91.122.61', 'Any') $R)) 'one outside entry makes the rule open'
+ok (-not (Test-AllInRange @() $R)) 'no entries is not "inside"'
+$threw = $false; try { Test-InRange '1.2.3.4' 'nonsense' | Out-Null } catch { $threw = $true }
+ok $threw 'a malformed range throws instead of answering'
+
+# --- which rules reach sshd on 22 -------------------------------------------
+ok (Test-ReachesSshd 'TCP' '22' 'Any') 'TCP 22 any program'
+ok (Test-ReachesSshd 'TCP' @('80', '22') 'Any') 'TCP list containing 22'
+ok (Test-ReachesSshd '6' '20-30' 'Any') 'protocol number 6, range over 22'
+ok (Test-ReachesSshd 'Any' 'Any' 'Any') 'allow-everything rule'
+ok (Test-ReachesSshd 'TCP' '22' '%SystemRoot%\system32\OpenSSH\sshd.exe') 'the stock OpenSSH rule (env-var path)'
+ok (Test-ReachesSshd 'TCP' 'Any' 'C:\Windows\System32\OpenSSH\sshd.exe') 'any port for sshd.exe'
+ok (-not (Test-ReachesSshd 'UDP' '22' 'Any')) 'UDP does not reach sshd'
+ok (-not (Test-ReachesSshd 'TCP' '23' 'Any')) 'other port'
+ok (-not (Test-ReachesSshd 'TCP' '23-80' 'Any')) 'range above 22'
+ok (-not (Test-ReachesSshd 'TCP' 'Any' 'C:\Program Files\Tailscale\tailscaled.exe')) 'another program, any port'
+ok (-not (Test-ReachesSshd 'TCP' @('RPC', 'RPCEPMap') 'Any')) 'RPC keywords'
+ok (-not (Test-ReachesSshd 'ICMPv4' 'Any' 'Any')) 'ICMP'
+
+# --- staged keys -------------------------------------------------------------
+$k = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKGku+EIuTYTR7DTjDVb/alMUiae8pf7ARPFzQQDG57Z apisi@whizdomlift-dell-platform-server-2026-12-11'
+$kf = 'from="100.91.122.61" ' + $k
+$r = Get-KeyLines ($kf + "`r`n")
+ok ($r.Keys.Count -eq 1 -and $r.Keys[0] -eq $kf -and -not $r.Errors.Count) 'from= pinned key accepted, CRLF stripped' ($r.Keys -join '|')
+$r = Get-KeyLines ("# Dell`n`n" + $k + "`n")
+ok ($r.Keys.Count -eq 1 -and -not $r.Errors.Count) 'comments and blank lines skipped'
+$r = Get-KeyLines ('command="whoami" ' + $k)
+ok ($r.Keys.Count -eq 0 -and $r.Errors.Count -eq 1) 'command= option refused (ssh-keygen -lf accepts it, so the script must)'
+$r = Get-KeyLines ('no-pty ' + $k)
+ok ($r.Keys.Count -eq 0 -and $r.Errors.Count -eq 1) 'other options refused'
+$r = Get-KeyLines ('from="100.91.122.61 , x" ' + $k)
+ok ($r.Keys.Count -eq 0) 'from= with spaces refused'
+$r = Get-KeyLines "-----BEGIN OPENSSH PRIVATE KEY-----`nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=`n-----END OPENSSH PRIVATE KEY-----`n"
+ok ($r.Keys.Count -eq 0 -and $r.Errors[0] -match 'PRIVATE key') 'a private key is refused outright' ($r.Errors -join '|')
+$r = Get-KeyLines ($k + "`n" + 'garbage line')
+ok ($r.Keys.Count -eq 1 -and $r.Errors.Count -eq 1) 'a bad line is reported, not silently dropped'
+$r = Get-KeyLines ('SSH-ED25519 ' + ($k -split ' ')[1])
+ok ($r.Keys.Count -eq 0) 'key type is case-sensitive'
+$r = Get-KeyLines ('ssh-ed25519 AAAA!!!notbase64 x')
+ok ($r.Keys.Count -eq 0) 'non-base64 blob refused'
+ok ((Get-KeyBlob $kf) -eq ($k -split ' ')[1]) 'blob read past from='
+ok ((Get-KeyBlob $k) -eq ($k -split ' ')[1]) 'blob without options'
+
+$g = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIESh24WRuXMRcIOHu3ivj9o/vd35tCBltS9VHYTW66DW administrator@whizdomlift-gateway'
+$m = @(Merge-KeyLines @($g, $k) @($kf))
+ok ($m.Count -eq 2 -and $m[0] -eq $g -and $m[1] -eq $kf) 're-staging a key replaces its line in place (adds from=)' ($m -join ' | ')
+$m = @(Merge-KeyLines @() @($kf))
+ok ($m.Count -eq 1) 'first key into an empty file'
+$m = @(Merge-KeyLines @($g) @())
+ok ($m.Count -eq 1 -and $m[0] -eq $g) 'nothing staged keeps existing keys'
+$m = @(Merge-KeyLines @() @())
+ok ($m.Count -eq 0) 'nothing at all -> no keys'
+
+# --- sshd_config managed block ---------------------------------------------
+$default = "# This is the sshd server system-wide configuration file.`r`n#Port 22`r`n#PubkeyAuthentication yes`r`n" +
+           "#PasswordAuthentication yes`r`nAuthorizedKeysFile`t.ssh/authorized_keys`r`nSubsystem`tsftp`tsftp-server.exe`r`n`r`n" +
+           "Match Group administrators`r`n       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys`r`n"
+$once = Set-ManagedBlock $default
+$twice = Set-ManagedBlock $once
+ok (Test-ManagedBlockFirst $once) 'block is first'
+ok ($twice -ceq $once) 'applying it again changes nothing (idempotent)'
+ok (([regex]::Matches($twice, [regex]::Escape($BlockBegin))).Count -eq 1) 'exactly one block after two runs'
+ok ($once.EndsWith($default)) 'the original file follows untouched'
+ok (-not ($once -replace "`r`n", '').Contains("`n")) 'CRLF file stays CRLF'
+$lines = $once -split "`r`n"
+$pa = [array]::IndexOf($lines, 'PasswordAuthentication no'); $mg = [array]::IndexOf($lines, 'Match Group administrators')
+ok ($pa -ge 0 -and $pa -lt $mg) 'key-only settings come before the Match block' "$pa vs $mg"
+$lf = Set-ManagedBlock ($default -replace "`r`n", "`n")
+ok (-not $lf.Contains("`r")) 'LF file stays LF'
+$moved = Set-ManagedBlock ("Port 22`r`n" + ($once -replace '^(?s).*?# <<< WhizdomLift\r\n', '') + ($BlockBegin + "`r`nPasswordAuthentication yes`r`n" + $BlockEnd + "`r`n"))
+ok ((Test-ManagedBlockFirst $moved) -and -not $moved.Contains("`r`nPasswordAuthentication yes") -and $moved.Contains("`r`n#PasswordAuthentication yes")) 'a stale block lower down is removed (the stock commented line stays) and the fresh one put first'
+ok (-not (Test-ManagedBlockFirst $default)) 'the stock file has no block'
+foreach ($line in $BlockBody) { ok ($once.Contains($line + "`r`n")) "block carries: $line" }
+
+Write-Host ''
+Write-Host ("{0} checks, {1} failure(s)" -f $script:count, $script:fails)
+if ($script:fails) { exit 1 } else { exit 0 }

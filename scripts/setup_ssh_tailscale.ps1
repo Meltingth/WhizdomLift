@@ -1,0 +1,520 @@
+<#
+.SYNOPSIS
+    Key-only SSH server on this machine, reachable over Tailscale only. Run ELEVATED to set up.
+    -Check reports the current state, needs no elevation and changes nothing.
+
+.DESCRIPTION
+    Context. 11 Dec 2026 the owner asked for SSH between the Gateway and the Dell (PLATFORM_SERVER):
+    both directions, keys only, over Tailscale only. Windows OpenSSH Server was not installed, and
+    this machine's Claude session cannot elevate, so the server side is this script, run once by
+    the owner from an elevated PowerShell. Running it again is safe: every step checks first.
+
+    What it does, in this order. Each step is read back, and the summary reports what is actually
+    there, not what was asked for (CLAUDE.md 6.16 / 6.19: "the command did not error" is not
+    "the job is done").
+      1. Installs the OpenSSH.Server Windows capability if sshd.exe is missing (Windows Update).
+      2. Narrows inbound TCP 22 to -TailnetRange BEFORE sshd ever runs. Installing the capability
+         creates the rule OpenSSH-Server-In-TCP open to every address, and Windows allow rules add
+         up - a second, narrower rule restricts nothing - so that rule itself is narrowed. Then
+         EVERY enabled inbound allow rule that can reach sshd on 22 is checked; one that admits a
+         source outside the tailnet stops the script before sshd starts. A rule counts as
+         tailnet-only when all its remote addresses are inside -TailnetRange, or all its LOCAL
+         addresses are (traffic addressed to the Tailscale IP only arrives through the tunnel -
+         Windows' strong host model - which is why the check also fails if any interface has weak
+         host receive enabled). Tailscale's own Windows rule, which admits everything addressed
+         to the Tailscale IP, is of the second kind; the tailnet policy filters that traffic.
+      3. Starts sshd once so it creates C:\ProgramData\ssh with its own ACLs and host keys, and
+         stops it again (a second or two, already tailnet-only). Skipped when the keys exist.
+      4. Puts a managed block at the TOP of sshd_config - for each keyword sshd uses the first
+         value it reads, so nothing further down can undo it - and validates with sshd -t; if
+         that fails the previous file is put back and nothing is started. Sets DefaultShell to
+         Windows PowerShell 5.1, like the Dell.
+      5. Authorizes the public keys staged in -KeysFrom (default %USERPROFILE%\.ssh\peers\*.pub) in
+         C:\ProgramData\ssh\administrators_authorized_keys - the file Windows OpenSSH reads for
+         EVERY member of Administrators instead of ~\.ssh\authorized_keys - with an ACL of
+         Administrators + SYSTEM only (sshd ignores the file otherwise). Keys already in the file
+         are kept; a staged line with the same key replaces its old line. Refused outright: a
+         private key staged by mistake, and any option other than from="...".
+         No keys = sshd runs but nobody can log in.
+      6. Sets sshd to Automatic, starts (or restarts) it, and prints the host key fingerprints to
+         compare with the peer before it trusts this machine.
+
+    What it does NOT touch: the lift captures, any COM port, Tailscale or its policy.
+    Refuses to run the setup inside an SSH session (step 6 restarts sshd, which would cut that
+    session off half way). Every setup run writes a transcript: docs\ops\ssh_setup_<date>_<time>.txt
+
+    Security note. Windows OpenSSH normally gives an administrator who logs in with a key a full
+    administrator token - no UAC prompt. Whoever holds an authorized private key can therefore do
+    anything on this machine an elevated console can. That is why each key is pinned with from=
+    to its owner's tailnet address.
+
+.PARAMETER Check
+    Report only: no changes, no elevation needed. Without elevation some items read "needs
+    elevation" (on this machine even reading the firewall rules does).
+
+.PARAMETER KeysFrom
+    Folder of *.pub files to authorize: one key per line, optionally preceded by from="...".
+    Default: %USERPROFILE%\.ssh\peers
+
+.PARAMETER TailnetRange
+    The only sources allowed to reach port 22. Default 100.64.0.0/10 (Tailscale's range).
+
+.EXAMPLE
+    # elevated PowerShell ("Run as administrator"):
+    powershell -NoProfile -ExecutionPolicy Bypass -File D:\WhizdomLift\scripts\setup_ssh_tailscale.ps1
+
+.EXAMPLE
+    # any PowerShell, changes nothing:
+    powershell -NoProfile -ExecutionPolicy Bypass -File D:\WhizdomLift\scripts\setup_ssh_tailscale.ps1 -Check
+#>
+[CmdletBinding()]
+param(
+    [switch] $Check,
+    [string] $KeysFrom = '',
+    [string] $TailnetRange = '100.64.0.0/10'
+)
+
+# ------------------------------------------------------------------ settings
+$BlockBegin = '# >>> WhizdomLift: key-only SSH over Tailscale - managed by scripts/setup_ssh_tailscale.ps1, edit the script'
+$BlockEnd   = '# <<< WhizdomLift'
+$BlockBody  = @(
+    'PubkeyAuthentication yes',
+    'PasswordAuthentication no',
+    'ChallengeResponseAuthentication no',      # OpenSSH 8.1 name; 8.7+ also accepts it
+    'AuthenticationMethods publickey',
+    'PermitEmptyPasswords no',
+    'MaxAuthTries 3',
+    'AllowTcpForwarding no',
+    'AllowAgentForwarding no'
+)
+# Effective values sshd -T must print once the block is in place.
+$Expected = [ordered]@{
+    'pubkeyauthentication'   = 'yes'
+    'passwordauthentication' = 'no'
+    'authenticationmethods'  = 'publickey'
+    'permitemptypasswords'   = 'no'
+    'allowtcpforwarding'     = 'no'
+}
+# One public key per line: optional from="..." (no spaces), key type, base64, optional comment.
+$KeyPattern = '^(?:from="[^"\s]+"\s+)?(?:ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa)\s+[A-Za-z0-9+/]+={0,3}(?:\s+[ -~]*)?$'
+$PowerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+
+# ------------------------------------------------------------------ pure helpers (tests dot-source this file)
+function ConvertTo-IPv4Number([string] $ip) {
+    if ($ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { return $null }
+    $parts = $ip.Split('.') | ForEach-Object { [int] $_ }
+    if (@($parts | Where-Object { $_ -gt 255 }).Count) { return $null }
+    return ([long] $parts[0] * 16777216) + ([long] $parts[1] * 65536) + ([long] $parts[2] * 256) + [long] $parts[3]
+}
+
+function Get-PrefixLength([string] $mask) {
+    # '10' or '255.192.0.0' -> 10; $null when it is not a valid, contiguous mask.
+    if ($mask -match '^\d{1,2}$') { if ([int] $mask -le 32) { return [int] $mask } else { return $null } }
+    $n = ConvertTo-IPv4Number $mask
+    if ($null -eq $n) { return $null }
+    for ($p = 0; $p -le 32; $p++) {
+        $m = if ($p -eq 0) { [long] 0 } else { [long] 4294967296 - [long] [math]::Pow(2, 32 - $p) }
+        if ($m -eq $n) { return $p }
+    }
+    return $null
+}
+
+function Test-InRange([string] $entry, [string] $range) {
+    # True only when EVERY address $entry can stand for lies inside $range (a.b.c.d/n).
+    # Keywords (Any, LocalSubnet, DNS, ...), IPv6 and anything unparsable count as outside.
+    $rb, $rp = $range -split '/', 2
+    $rbase = ConvertTo-IPv4Number $rb
+    $rpre = Get-PrefixLength $rp
+    if ($null -eq $rbase -or $null -eq $rpre) { throw "bad range '$range'" }
+    $size = [long] [math]::Pow(2, 32 - $rpre)
+    $lo = $rbase - ($rbase % $size)
+    $hi = $lo + $size - 1
+    $e = $entry.Trim()
+    if ($e -match '^([\d.]+)-([\d.]+)$') {
+        $a = ConvertTo-IPv4Number $Matches[1]; $b = ConvertTo-IPv4Number $Matches[2]
+        if ($null -eq $a -or $null -eq $b -or $a -gt $b) { return $false }
+        return ($a -ge $lo -and $b -le $hi)
+    }
+    if ($e -match '^([\d.]+)/([\d.]+)$') {
+        $base = ConvertTo-IPv4Number $Matches[1]; $p = Get-PrefixLength $Matches[2]
+        if ($null -eq $base -or $null -eq $p -or $p -lt $rpre) { return $false }
+        return ($base -ge $lo -and $base -le $hi)
+    }
+    $n = ConvertTo-IPv4Number $e
+    if ($null -eq $n) { return $false }
+    return ($n -ge $lo -and $n -le $hi)
+}
+
+function Test-AllInRange($entries, [string] $range) {
+    $list = @($entries | ForEach-Object { [string] $_ } | Where-Object { $_ -ne '' })
+    if (-not $list.Count) { return $false }
+    return (@($list | Where-Object { -not (Test-InRange $_ $range) }).Count -eq 0)
+}
+
+function Test-PortCovers22($localPorts) {
+    foreach ($p in @($localPorts)) {
+        $s = [string] $p
+        if ($s -eq 'Any') { return $true }
+        if ($s -match '^\d+$' -and [int] $s -eq 22) { return $true }
+        if ($s -match '^(\d+)-(\d+)$' -and [int] $Matches[1] -le 22 -and [int] $Matches[2] -ge 22) { return $true }
+    }
+    return $false
+}
+
+function Test-ReachesSshd($protocol, $localPorts, [string] $program) {
+    # Could an inbound allow rule with these filters admit a TCP connection to sshd on port 22?
+    if (@('TCP', '6', 'Any') -notcontains [string] $protocol) { return $false }
+    if (-not (Test-PortCovers22 $localPorts)) { return $false }
+    return ($program -eq '' -or $program -eq 'Any' -or $program -like '*\sshd.exe')
+}
+
+function Get-KeyLines([string] $text) {
+    # -> @{ Keys = lines that are clean public keys; Errors = why the others are not }
+    $keys = @(); $errors = @()
+    if ($text -match 'PRIVATE KEY') {
+        return @{ Keys = @(); Errors = @('this is a PRIVATE key - stage only the .pub file, never the private key') }
+    }
+    foreach ($raw in ($text -split "\r?\n")) {
+        $l = $raw.Trim()
+        if ($l -eq '' -or $l.StartsWith('#')) { continue }
+        if ($l -cmatch $KeyPattern) { $keys += $l }
+        else {
+            $show = if ($l.Length -gt 48) { $l.Substring(0, 48) + '...' } else { $l }
+            $errors += "not a public key line (only from=`"...`" is allowed as an option): $show"
+        }
+    }
+    return @{ Keys = $keys; Errors = $errors }
+}
+
+function Get-KeyBlob([string] $line) {
+    $bare = $line -replace '^from="[^"]*"\s+', ''
+    return ($bare -split '\s+')[1]
+}
+
+function Merge-KeyLines($existing, $staged) {
+    # Existing lines first (in their order), then new ones; a staged line replaces the existing
+    # line holding the same key, so changing a key's from= is a re-stage, not a hand edit.
+    $byBlob = [ordered]@{}
+    foreach ($l in @($existing)) { if ($l) { $byBlob[(Get-KeyBlob $l)] = $l } }
+    foreach ($l in @($staged)) { if ($l) { $byBlob[(Get-KeyBlob $l)] = $l } }
+    return @($byBlob.Values)
+}
+
+function Set-ManagedBlock([string] $text) {
+    # The managed block goes first in the file; an older copy of it is removed.
+    $nl = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $pattern = '(?s)' + [regex]::Escape($BlockBegin) + '.*?' + [regex]::Escape($BlockEnd) + '[^\n]*\n?'
+    $rest = [regex]::Replace($text, $pattern, '')
+    $block = @($BlockBegin) + $BlockBody + @($BlockEnd)
+    return (($block -join $nl) + $nl + $rest)
+}
+
+function Test-ManagedBlockFirst([string] $text) {
+    $first = ($text -split "\r?\n" | Where-Object { $_.Trim() -ne '' } | Select-Object -First 1)
+    return ($first -eq $BlockBegin)
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }    # dot-sourced by the tests: helpers only
+
+# ------------------------------------------------------------------ main
+$ErrorActionPreference = 'Stop'
+$root    = Split-Path -Parent $PSScriptRoot     # read in the body: empty in a 5.1 param default
+if (-not $KeysFrom) { $KeysFrom = Join-Path $env:USERPROFILE '.ssh\peers' }
+$sshDir  = Join-Path $env:ProgramData 'ssh'
+$cfgPath = Join-Path $sshDir 'sshd_config'
+$akPath  = Join-Path $sshDir 'administrators_authorized_keys'
+$bin     = Join-Path $env:SystemRoot 'System32\OpenSSH'
+$sshdExe = Join-Path $bin 'sshd.exe'
+$keygen  = Join-Path $bin 'ssh-keygen.exe'
+$ruleName = 'OpenSSH-Server-In-TCP'
+$inv     = [Globalization.CultureInfo]::InvariantCulture   # this account's culture writes Buddhist years
+$stamp   = (Get-Date).ToString('yyyyMMdd_HHmmss', $inv)
+$script:transcribing = $false
+
+function Step([string] $msg) { Write-Host ''; Write-Host "== $msg" }
+
+function Invoke-Native([string] $exe, [string[]] $arguments) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $exe @arguments 2>&1 | Out-String
+        return @{ Code = $LASTEXITCODE; Out = $out.Trim() }
+    } finally { $ErrorActionPreference = $prev }
+}
+
+function Stop-Here([string] $msg, [int] $code) {
+    Write-Host ''
+    Write-Host "FAIL: $msg"
+    Write-Host 'Nothing after this point was done.'
+    if ($script:transcribing) { Stop-Transcript | Out-Null }
+    exit $code
+}
+
+function Get-FirewallVerdict([string] $range) {
+    $lines = @(); $ok = $true
+    foreach ($p in Get-NetFirewallProfile -PolicyStore ActiveStore) {
+        $lines += ('profile {0}: enabled={1}, default inbound={2}' -f $p.Name, $p.Enabled, $p.DefaultInboundAction)
+        if ([string] $p.Enabled -ne 'True' -or [string] $p.DefaultInboundAction -eq 'Allow') {
+            $ok = $false; $lines += "   !! profile $($p.Name) lets inbound traffic in regardless of the rules"
+        }
+    }
+    # A LAN interface with weak host receive would accept packets addressed to the Tailscale IP;
+    # Tailscale's own adapter and loopback do not matter for that.
+    $weak = @(Get-NetIPInterface -AddressFamily IPv4 | Where-Object {
+        [string] $_.WeakHostReceive -eq 'Enabled' -and $_.InterfaceAlias -notlike 'Tailscale*' -and $_.InterfaceAlias -notlike 'Loopback*' })
+    foreach ($w in $weak) { $lines += "   (interface $($w.InterfaceAlias) has weak host receive ON)" }
+    $ports = @{}; foreach ($f in Get-NetFirewallPortFilter -All -PolicyStore ActiveStore) { $ports[$f.InstanceID] = $f }
+    $addrs = @{}; foreach ($f in Get-NetFirewallAddressFilter -All -PolicyStore ActiveStore) { $addrs[$f.InstanceID] = $f }
+    $apps  = @{}; foreach ($f in Get-NetFirewallApplicationFilter -All -PolicyStore ActiveStore) { $apps[$f.InstanceID] = $f }
+    $hits = 0
+    foreach ($r in Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Allow -Enabled True) {
+        $pf = $ports[$r.InstanceID]; $af = $addrs[$r.InstanceID]; $ap = $apps[$r.InstanceID]
+        if (-not $pf) { $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue }          # slow path
+        if (-not $af) { $af = $r | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue }
+        if (-not $ap) { $ap = $r | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue }
+        if (-not $pf -or -not $af -or -not $ap) {
+            $ok = $false; $lines += "   !! rule $($r.Name): its filters could not be read"; continue
+        }
+        if (-not (Test-ReachesSshd $pf.Protocol $pf.LocalPort ([string] $ap.Program))) { continue }
+        $hits++
+        $remoteOk = Test-AllInRange $af.RemoteAddress $range
+        $localOk  = (Test-AllInRange $af.LocalAddress $range) -and -not $weak.Count
+        $how = if ($remoteOk) { 'remote inside the tailnet' } elseif ($localOk) { 'only to the Tailscale address' } else { 'OPEN BEYOND THE TAILNET' }
+        $lines += ('rule {0} [{1}] profile={2} remote={3} local={4} -> {5}' -f $r.Name, $r.DisplayName, $r.Profile,
+                   (@($af.RemoteAddress) -join ','), (@($af.LocalAddress) -join ','), $how)
+        if (-not ($remoteOk -or $localOk)) { $ok = $false }
+    }
+    if (-not $hits) { $lines += 'no enabled inbound allow rule reaches TCP 22 (sshd cannot be reached from any network)' }
+    return @{ Ok = $ok; Hits = $hits; Lines = $lines }
+}
+
+function Show-Summary([bool] $elevated) {
+    # Everything read back from the machine. Sets $script:summaryOk (never returned through the
+    # pipeline: any stray output would turn a failed summary into a truthy array).
+    Step 'Summary - read back from the machine'
+    $script:summaryOk = $false
+    $ok = $true; $notes = @()
+    $installed = Test-Path -LiteralPath $sshdExe
+    Write-Host ('sshd.exe installed:      {0}' -f $installed)
+    if (-not $installed) { Write-Host 'NOT READY: OpenSSH Server is not installed.'; return }
+
+    $svc = Get-Service sshd -ErrorAction SilentlyContinue
+    if ($svc) {
+        Write-Host ('service sshd:            {0}, start {1}' -f $svc.Status, $svc.StartType)
+        if ([string] $svc.Status -ne 'Running') { $ok = $false; $notes += 'sshd is not running' }
+        if ([string] $svc.StartType -ne 'Automatic') { $ok = $false; $notes += 'sshd does not start automatically' }
+    } else { $ok = $false; $notes += 'no sshd service'; Write-Host 'service sshd:            missing' }
+
+    $listen = @(Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue)
+    $owners = @($listen | ForEach-Object { (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName } | Sort-Object -Unique)
+    Write-Host ('listening on TCP 22:     {0}' -f $(if ($listen.Count) { (@($listen | ForEach-Object { $_.LocalAddress }) -join ', ') + ' by ' + ($owners -join ',') } else { 'nothing' }))
+    if (-not $listen.Count) { $ok = $false; $notes += 'nothing listens on TCP 22' }
+
+    if ($elevated) {
+        $fw = Get-FirewallVerdict $TailnetRange
+        Write-Host 'firewall:'
+        $fw.Lines | ForEach-Object { Write-Host "    $_" }
+        if (-not $fw.Ok) { $ok = $false; $notes += 'port 22 is reachable from outside the tailnet' }
+    } else { Write-Host 'firewall:                needs elevation to read on this machine'; $notes += 'firewall not verified (no elevation)' }
+
+    if (Test-Path -LiteralPath $cfgPath) {
+        try {
+            $text = [IO.File]::ReadAllText($cfgPath)
+            $first = Test-ManagedBlockFirst $text
+            Write-Host ('sshd_config block first: {0}' -f $first)
+            if (-not $first) { $ok = $false; $notes += 'the key-only block is not at the top of sshd_config' }
+        } catch { Write-Host 'sshd_config:             not readable without elevation'; $notes += 'sshd_config not verified (no elevation)' }
+    } else { $ok = $false; $notes += 'no sshd_config yet'; Write-Host 'sshd_config:             missing' }
+
+    if ($elevated) {
+        $t = Invoke-Native $sshdExe @('-T')
+        if ($t.Code -ne 0) { $ok = $false; $notes += 'sshd -T failed'; Write-Host "sshd -T failed: $($t.Out)" }
+        else {
+            $eff = @{}
+            foreach ($l in ($t.Out -split "\r?\n")) { $k, $v = $l.Trim() -split '\s+', 2; if ($k) { $eff[$k.ToLowerInvariant()] = $v } }
+            foreach ($k in $Expected.Keys) {
+                $have = $eff[$k]
+                Write-Host ('effective {0,-24} {1}' -f $k, $have)
+                if ($have -ne $Expected[$k]) { $ok = $false; $notes += "effective $k is '$have', not '$($Expected[$k])'" }
+            }
+        }
+        $shell = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -ErrorAction SilentlyContinue).DefaultShell
+        Write-Host ('DefaultShell:            {0}' -f $(if ($shell) { $shell } else { '(cmd.exe)' }))
+        if (Test-Path -LiteralPath $akPath) {
+            $acl = Get-Acl -LiteralPath $akPath
+            $sids = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
+            $aclOk = $acl.AreAccessRulesProtected -and (@(Compare-Object $sids @('S-1-5-18', 'S-1-5-32-544')).Count -eq 0)
+            Write-Host ('authorized keys ACL:     {0} (owner {1}; {2})' -f $(if ($aclOk) { 'Administrators + SYSTEM only' } else { 'WRONG' }), $acl.Owner, ($sids -join ', '))
+            if (-not $aclOk) { $ok = $false; $notes += 'administrators_authorized_keys has the wrong ACL - sshd will ignore it' }
+            $fp = Invoke-Native $keygen @('-lf', $akPath)
+            $n = @(($fp.Out -split "\r?\n") | Where-Object { $_ -match 'SHA256:' })
+            Write-Host ('authorized keys:         {0}' -f $n.Count)
+            $n | ForEach-Object { Write-Host "    $_" }
+            foreach ($k in (Get-KeyLines ([IO.File]::ReadAllText($akPath))).Keys) {
+                if ($k -match '^from="([^"]*)"') { Write-Host "    pinned from=$($Matches[1]): ...$((Get-KeyBlob $k).Substring((Get-KeyBlob $k).Length - 12))" }
+                else { Write-Host "    NOT pinned (no from=): ...$((Get-KeyBlob $k).Substring((Get-KeyBlob $k).Length - 12))" }
+            }
+            if (-not $n.Count) { $ok = $false; $notes += 'no authorized keys - nobody can log in' }
+        } else { $ok = $false; $notes += 'no administrators_authorized_keys - nobody can log in'; Write-Host 'authorized keys:         none' }
+    } else { Write-Host 'effective config, keys:  need elevation'; $notes += 'effective config and keys not verified (no elevation)' }
+
+    Write-Host 'host key fingerprints (send these to the peer to compare before it connects):'
+    foreach ($pub in @(Get-ChildItem -LiteralPath $sshDir -Filter 'ssh_host_*_key.pub' -ErrorAction SilentlyContinue)) {
+        $fp = Invoke-Native $keygen @('-lf', $pub.FullName)
+        Write-Host "    $($fp.Out)"
+    }
+    Write-Host ''
+    if ($ok -and $elevated) { Write-Host 'READY: key-only sshd, reachable from the tailnet only, with the keys above authorized.' }
+    elseif ($ok) { Write-Host 'NO PROBLEM FOUND in what could be read without elevation - run elevated for the full check.' }
+    else { Write-Host 'NOT READY:'; $notes | ForEach-Object { Write-Host "  - $_" } }
+    if (-not $elevated -and $ok) { $notes | ForEach-Object { Write-Host "  - $_" } }
+    $script:summaryOk = $ok
+}
+
+# ------------------------------------------------------------------ preflight
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$elevated = ([Security.Principal.WindowsPrincipal] $identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+if ($Check) {
+    Show-Summary $elevated | Out-Null
+    if ($script:summaryOk -eq $true) { exit 0 } else { exit 4 }
+}
+if (-not $elevated) {
+    Write-Host 'NOT ELEVATED - nothing was changed.'
+    Write-Host 'Open "Windows PowerShell" with "Run as administrator" and run this script again,'
+    Write-Host 'or add -Check to only report the current state.'
+    exit 1
+}
+if ($env:SSH_CONNECTION -or $env:SSH_CLIENT) {
+    Write-Host 'This is an SSH session - nothing was changed. Run the setup from the console or RDP:'
+    Write-Host 'it may restart sshd, which would cut this session off half way. (-Check is fine here.)'
+    exit 1
+}
+$null = Test-InRange '100.64.0.1' $TailnetRange      # throws now on a malformed -TailnetRange
+
+$transcript = Join-Path $root ('docs\ops\ssh_setup_{0}.txt' -f $stamp)
+Start-Transcript -Path $transcript | Out-Null
+$script:transcribing = $true
+Write-Host ('elevated as {0} on {1}; tailnet range {2}; keys from {3}' -f $identity.Name, $env:COMPUTERNAME, $TailnetRange, $KeysFrom)
+
+# ------------------------------------------------------------------ 1. install
+Step '1. OpenSSH Server'
+if (Test-Path -LiteralPath $sshdExe) { Write-Host "already installed: $sshdExe" }
+else {
+    $cap = Get-WindowsCapability -Online | Where-Object { $_.Name -like 'OpenSSH.Server*' } | Select-Object -First 1
+    if (-not $cap) { Stop-Here 'this Windows offers no OpenSSH.Server capability' 3 }
+    Write-Host ('installing {0} (state {1}) from Windows Update - this can take a few minutes...' -f $cap.Name, $cap.State)
+    try { $res = Add-WindowsCapability -Online -Name $cap.Name }
+    catch { Stop-Here ('installation failed: ' + $_.Exception.Message + ' (if Windows Update is blocked on this machine, the capability cannot be added this way)') 3 }
+    if (-not (Test-Path -LiteralPath $sshdExe) -or -not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+        if ($res.RestartNeeded) { Stop-Here 'Windows needs a restart to finish installing OpenSSH. NOT restarting - the lift captures run here. Restart when it suits you, then run this script again.' 5 }
+        Stop-Here "installation reported success, but $sshdExe or the sshd service is still missing" 3
+    }
+    Write-Host ('installed: sshd.exe {0}' -f (Get-Item -LiteralPath $sshdExe).VersionInfo.FileVersion)
+}
+if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { Stop-Here 'sshd.exe is present but the sshd service is not' 3 }
+
+# ------------------------------------------------------------------ 2. firewall
+Step "2. Firewall: TCP 22 from $TailnetRange only"
+$rule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
+if ($rule) {
+    Set-NetFirewallRule -Name $ruleName -RemoteAddress $TailnetRange -Enabled True
+    Write-Host "narrowed the existing rule $ruleName to remote $TailnetRange"
+} else {
+    New-NetFirewallRule -Name $ruleName -DisplayName 'OpenSSH SSH Server (sshd)' -Direction Inbound -Protocol TCP `
+        -LocalPort 22 -Action Allow -Program $sshdExe -RemoteAddress $TailnetRange -Profile Any -Enabled True | Out-Null
+    Write-Host "created $ruleName for remote $TailnetRange (the installation had not created one)"
+}
+$fw = Get-FirewallVerdict $TailnetRange
+$fw.Lines | ForEach-Object { Write-Host "    $_" }
+if (-not $fw.Ok) { Stop-Here 'TCP 22 can still be reached from outside the tailnet (rules marked above) - sshd was NOT started. Narrow or disable those rules, then run again.' 3 }
+
+# ------------------------------------------------------------------ 3. first start
+Step '3. Host keys and C:\ProgramData\ssh'
+$wasRunning = [string] (Get-Service sshd).Status -eq 'Running'
+if (Test-Path -LiteralPath (Join-Path $sshDir 'ssh_host_ed25519_key')) { Write-Host 'host keys already exist' }
+else {
+    Start-Service sshd
+    Start-Sleep -Seconds 2
+    if (-not $wasRunning) { Stop-Service sshd }    # stays down until the configuration below is validated
+    if (-not (Test-Path -LiteralPath (Join-Path $sshDir 'ssh_host_ed25519_key'))) { Stop-Here 'sshd started but created no host keys' 3 }
+    Write-Host 'sshd created its host keys and C:\ProgramData\ssh'
+}
+
+# ------------------------------------------------------------------ 4. sshd_config
+Step '4. sshd_config: keys only'
+if (-not (Test-Path -LiteralPath $cfgPath)) {
+    $default = Join-Path $bin 'sshd_config_default'
+    if (-not (Test-Path -LiteralPath $default)) { Stop-Here "neither $cfgPath nor $default exists" 3 }
+    Copy-Item -LiteralPath $default -Destination $cfgPath
+    Write-Host "created $cfgPath from sshd_config_default"
+}
+$before = [IO.File]::ReadAllText($cfgPath)
+$after = Set-ManagedBlock $before
+$backup = $null
+if ($after -ceq $before) { Write-Host 'the managed block is already in place' }
+else {
+    $backup = "$cfgPath.before_$stamp"
+    Copy-Item -LiteralPath $cfgPath -Destination $backup
+    [IO.File]::WriteAllText($cfgPath, $after, (New-Object Text.UTF8Encoding $false))   # no BOM: sshd would read it as part of the first keyword
+    Write-Host "wrote the managed block (the previous file is kept as $backup)"
+}
+$t = Invoke-Native $sshdExe @('-t')
+if ($t.Code -ne 0) {
+    if ($backup) { Copy-Item -LiteralPath $backup -Destination $cfgPath -Force; Write-Host 'put the previous sshd_config back' }
+    Stop-Here ('sshd -t rejected the configuration: ' + $t.Out) 3
+}
+Write-Host 'sshd -t: the configuration is valid'
+New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -Value $PowerShellExe -PropertyType String -Force | Out-Null
+Write-Host "DefaultShell = $PowerShellExe"
+
+# ------------------------------------------------------------------ 5. keys
+Step '5. Authorized keys'
+$staged = @(); $problems = @()
+if (Test-Path -LiteralPath $KeysFrom) {
+    foreach ($f in @(Get-ChildItem -LiteralPath $KeysFrom -Filter '*.pub' -File)) {
+        $r = Get-KeyLines ([IO.File]::ReadAllText($f.FullName))
+        foreach ($e in $r.Errors) { $problems += "$($f.Name): $e" }
+        if (-not $r.Errors.Count) {
+            $fp = Invoke-Native $keygen @('-lf', $f.FullName)       # the real parser must agree
+            if ($fp.Code -ne 0) { $problems += "$($f.Name): ssh-keygen cannot read it: $($fp.Out)" }
+            else { $staged += $r.Keys; Write-Host "staged $($f.Name): $($fp.Out)" }
+        }
+    }
+} else { Write-Host "no staging folder $KeysFrom" }
+if ($problems.Count) {
+    $problems | ForEach-Object { Write-Host "    !! $_" }
+    Stop-Here 'a staged file is not a clean public key (above) - no key was authorized, sshd was not (re)started' 3
+}
+$existing = @()
+if (Test-Path -LiteralPath $akPath) {
+    $r = Get-KeyLines ([IO.File]::ReadAllText($akPath))
+    if ($r.Errors.Count) {
+        $r.Errors | ForEach-Object { Write-Host "    !! existing line: $_" }
+        Stop-Here "$akPath has lines this script does not manage - fix them by hand first" 3
+    }
+    $existing = $r.Keys
+}
+$all = @(Merge-KeyLines $existing $staged)
+if (-not $all.Count) {
+    Write-Host 'no keys to authorize - sshd will run, but NOBODY can log in until a key is staged and this script runs again'
+} else {
+    $body = @("# managed by scripts/setup_ssh_tailscale.ps1 - stage keys in $KeysFrom and run it again") + $all
+    [IO.File]::WriteAllText($akPath, (($body -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding $false))
+    $ic = Invoke-Native 'icacls.exe' @($akPath, '/inheritance:r', '/grant:r', '*S-1-5-32-544:F', '/grant:r', '*S-1-5-18:F')
+    if ($ic.Code -ne 0) { Stop-Here ('icacls failed: ' + $ic.Out) 3 }
+    Write-Host ('{0} key(s) in {1} ({2} kept, {3} staged); ACL set to Administrators + SYSTEM' -f $all.Count, $akPath, @($existing).Count, $staged.Count)
+}
+
+# ------------------------------------------------------------------ 6. service
+Step '6. Service'
+Set-Service -Name sshd -StartupType Automatic
+if ([string] (Get-Service sshd).Status -eq 'Running') { Restart-Service sshd; Write-Host 'restarted sshd' }
+else { Start-Service sshd; Write-Host 'started sshd' }
+Start-Sleep -Seconds 2
+
+Show-Summary $true | Out-Null
+Write-Host ''
+Write-Host "transcript: $transcript"
+Stop-Transcript | Out-Null
+if ($script:summaryOk -eq $true) { exit 0 } else { exit 4 }
