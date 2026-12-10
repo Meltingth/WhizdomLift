@@ -61,6 +61,29 @@ ok ($u.Count -eq 1) 'weak host receive on a LAN interface makes it untrusted'
 $u = @(Get-UntrustedInterfaces @((If_ 'Tailscale' 'Enabled' 'Enabled'), (If_ 'Loopback Pseudo-Interface 1' 'Enabled' 'Enabled')))
 ok ($u.Count -eq 0) "Tailscale's own adapter and loopback do not count"
 
+# --- app-package and service scoping (first real run: ~30 Store-app rules) --
+ok (-not (Test-ReachesSshd 'Any' 'Any' 'Any' 'S-1-15-2-1234567890-1-2-3-4-5-6')) 'a Store-app rule (package SID, any port) cannot reach sshd'
+ok (-not (Test-ReachesSshd 'Any' 'Any' 'Any' 'S-1-15-2-1')) 'ALL APPLICATION PACKAGES does not cover unpackaged sshd'
+ok (Test-ReachesSshd 'Any' 'Any' 'Any' '') 'empty package = no package scoping'
+ok (-not (Test-ReachesSshd 'TCP' '22' 'Any' 'Any' 'Dnscache')) 'a rule for another service does not reach sshd'
+ok (Test-ReachesSshd 'TCP' '22' 'Any' 'Any' 'sshd') 'a rule for the sshd service does'
+ok (Test-ReachesSshd 'TCP' '22' 'Any' 'Any' '*') "'*' (every service) includes sshd"
+ok (Test-PackageScoped 'S-1-15-2-99') 'package SID is scoped'
+ok (-not (Test-PackageScoped 'Any') -and -not (Test-PackageScoped '')) 'Any / empty is not scoped'
+
+# --- Tailscale IPv6 -----------------------------------------------------------
+foreach ($in in @('fd7a:115c:a1e0::1234', 'fd7a:115c:a1e0:ab12::/64', 'FD7A:115C:A1E0::1', 'fd7a:115c:a1e0::/48',
+                  'fd7a:115c:a1e0::1-fd7a:115c:a1e0::ff')) {
+    ok (Test-InTailnet6 $in) "IPv6 inside the tailnet: $in"
+}
+foreach ($out in @('fd7a:115c:a1e1::1', 'fd7a:115c:a1e0::/40', 'fe80::1', '::1', '2001:db8::1', 'Any', '100.64.0.10',
+                   'fd7a:115c:a1e0::1-fd7b::1', 'fd7a:115c:a1e0::/129', 'garbage:')) {
+    ok (-not (Test-InTailnet6 $out)) "IPv6 outside the tailnet: '$out'"
+}
+ok (Test-AllInRange @('fd7a:115c:a1e0::5') $R) "Tailscale-In's IPv6 local address counts as tailnet"
+ok (Test-AllInRange @('100.64.0.10', 'fd7a:115c:a1e0::5') $R) 'mixed v4/v6 tailnet addresses'
+ok (-not (Test-AllInRange @('fd7a:115c:a1e0::5', 'fe80::1') $R)) 'one non-tailnet IPv6 address makes it open'
+
 # --- staged keys -------------------------------------------------------------
 $k = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA user@example-a'
 $kf = 'from="100.64.0.20" ' + $k

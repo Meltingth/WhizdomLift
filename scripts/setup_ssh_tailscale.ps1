@@ -24,7 +24,10 @@
          enabled accepts packets addressed to another local IP, so then local scoping is not
          trusted (forwarding point raised by the Dell session, 11 Dec). Tailscale's own Windows
          rule, which admits everything addressed to the Tailscale IP, is of the second kind; the
-         tailnet policy filters that traffic.
+         tailnet policy filters that traffic. Tailscale's IPv6 range fd7a:115c:a1e0::/48 counts as
+         tailnet too. Rules scoped to an app package (Store apps) or to another service cannot
+         apply to sshd and are only counted (first real run, 11 Dec: ~30 Store-app rules and
+         Tailscale's IPv6 rule stopped the setup before these two cases were understood).
       3. Starts sshd once so it creates C:\ProgramData\ssh with its own ACLs and host keys, and
          stops it again (a second or two, already tailnet-only). Skipped when the keys exist.
       4. Puts a managed block at the TOP of sshd_config - for each keyword sshd uses the first
@@ -147,10 +150,34 @@ function Test-InRange([string] $entry, [string] $range) {
     return ($n -ge $lo -and $n -le $hi)
 }
 
+function Test-InTailnet6([string] $entry) {
+    # True only when every address $entry stands for is inside Tailscale's IPv6 range
+    # fd7a:115c:a1e0::/48: one address, a prefix of /48 or longer, or a range inside it.
+    $prefix = [byte[]] (0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0)
+    $in6 = {
+        param([string] $a)
+        $ip = $null
+        if (-not [Net.IPAddress]::TryParse($a, [ref] $ip)) { return $false }
+        if ($ip.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetworkV6) { return $false }
+        $b = $ip.GetAddressBytes()
+        for ($i = 0; $i -lt 6; $i++) { if ($b[$i] -ne $prefix[$i]) { return $false } }
+        return $true
+    }
+    $e = $entry.Trim()
+    if ($e -notmatch ':') { return $false }
+    if ($e -match '^([0-9A-Fa-f:]+)-([0-9A-Fa-f:]+)$') { return ((& $in6 $Matches[1]) -and (& $in6 $Matches[2])) }
+    if ($e -match '^([0-9A-Fa-f:]+)/(\d{1,3})$') { return ([int] $Matches[2] -ge 48 -and [int] $Matches[2] -le 128 -and (& $in6 $Matches[1])) }
+    return (& $in6 $e)
+}
+
+function Test-InTailnet([string] $entry, [string] $range) {
+    return ((Test-InRange $entry $range) -or (Test-InTailnet6 $entry))
+}
+
 function Test-AllInRange($entries, [string] $range) {
     $list = @($entries | ForEach-Object { [string] $_ } | Where-Object { $_ -ne '' })
     if (-not $list.Count) { return $false }
-    return (@($list | Where-Object { -not (Test-InRange $_ $range) }).Count -eq 0)
+    return (@($list | Where-Object { -not (Test-InTailnet $_ $range) }).Count -eq 0)
 }
 
 function Test-PortCovers22($localPorts) {
@@ -163,10 +190,18 @@ function Test-PortCovers22($localPorts) {
     return $false
 }
 
-function Test-ReachesSshd($protocol, $localPorts, [string] $program) {
+function Test-PackageScoped([string] $package) {
+    # A rule scoped to an app package (an AppContainer SID, S-1-15-...) only applies to that
+    # packaged app's processes - never to sshd, which is not packaged.
+    return -not ($package -eq '' -or $package -eq 'Any')
+}
+
+function Test-ReachesSshd($protocol, $localPorts, [string] $program, [string] $package = 'Any', [string] $service = 'Any') {
     # Could an inbound allow rule with these filters admit a TCP connection to sshd on port 22?
     if (@('TCP', '6', 'Any') -notcontains [string] $protocol) { return $false }
     if (-not (Test-PortCovers22 $localPorts)) { return $false }
+    if (Test-PackageScoped $package) { return $false }
+    if (@('', 'Any', '*', 'sshd') -notcontains $service) { return $false }   # '*' = every service, sshd included
     return ($program -eq '' -or $program -eq 'Any' -or $program -like '*\sshd.exe')
 }
 
@@ -269,23 +304,32 @@ function Get-FirewallVerdict([string] $range) {
             $ok = $false; $lines += "   !! profile $($p.Name) lets inbound traffic in regardless of the rules"
         }
     }
-    $weak = @(Get-UntrustedInterfaces (Get-NetIPInterface -AddressFamily IPv4))
+    $weak = @(Get-UntrustedInterfaces (Get-NetIPInterface))     # IPv4 and IPv6 entries
     foreach ($w in $weak) {
-        $lines += "   (interface $($w.InterfaceAlias): weak host receive $($w.WeakHostReceive), forwarding $($w.Forwarding) - rules scoped only by local address are not trusted)"
+        $lines += "   (interface $($w.InterfaceAlias) $($w.AddressFamily): weak host receive $($w.WeakHostReceive), forwarding $($w.Forwarding) - rules scoped only by local address are not trusted)"
     }
     $ports = @{}; foreach ($f in Get-NetFirewallPortFilter -All -PolicyStore ActiveStore) { $ports[$f.InstanceID] = $f }
     $addrs = @{}; foreach ($f in Get-NetFirewallAddressFilter -All -PolicyStore ActiveStore) { $addrs[$f.InstanceID] = $f }
     $apps  = @{}; foreach ($f in Get-NetFirewallApplicationFilter -All -PolicyStore ActiveStore) { $apps[$f.InstanceID] = $f }
-    $hits = 0
+    $svcs  = @{}; foreach ($f in Get-NetFirewallServiceFilter -All -PolicyStore ActiveStore) { $svcs[$f.InstanceID] = $f }
+    $hits = 0; $packaged = 0; $otherService = 0
     foreach ($r in Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Allow -Enabled True) {
         $pf = $ports[$r.InstanceID]; $af = $addrs[$r.InstanceID]; $ap = $apps[$r.InstanceID]
         if (-not $pf) { $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue }          # slow path
         if (-not $af) { $af = $r | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue }
         if (-not $ap) { $ap = $r | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue }
-        if (-not $pf -or -not $af -or -not $ap) {
+        $sf = $svcs[$r.InstanceID]
+        if (-not $sf) { $sf = $r | Get-NetFirewallServiceFilter -ErrorAction SilentlyContinue }
+        if (-not $pf -or -not $af -or -not $ap -or -not $sf) {
             $ok = $false; $lines += "   !! rule $($r.Name): its filters could not be read"; continue
         }
-        if (-not (Test-ReachesSshd $pf.Protocol $pf.LocalPort ([string] $ap.Program))) { continue }
+        $pkg = [string] $ap.Package; $svc = [string] $sf.Service
+        if (Test-ReachesSshd $pf.Protocol $pf.LocalPort ([string] $ap.Program)) {
+            # Would reach 22 on protocol, port and program alone: say why it still does not.
+            if (Test-PackageScoped $pkg) { $packaged++; continue }
+            if (@('', 'Any', '*', 'sshd') -notcontains $svc) { $otherService++; continue }
+        }
+        if (-not (Test-ReachesSshd $pf.Protocol $pf.LocalPort ([string] $ap.Program) $pkg $svc)) { continue }
         $hits++
         $remoteOk = Test-AllInRange $af.RemoteAddress $range
         $localOk  = (Test-AllInRange $af.LocalAddress $range) -and -not $weak.Count
@@ -294,6 +338,8 @@ function Get-FirewallVerdict([string] $range) {
                    (@($af.RemoteAddress) -join ','), (@($af.LocalAddress) -join ','), $how)
         if (-not ($remoteOk -or $localOk)) { $ok = $false }
     }
+    if ($packaged) { $lines += "($packaged rule(s) open on TCP 22 by port and program are scoped to an app package - they cannot apply to sshd)" }
+    if ($otherService) { $lines += "($otherService rule(s) open on TCP 22 by port and program are scoped to another service - they cannot apply to sshd)" }
     if (-not $hits) { $lines += 'no enabled inbound allow rule reaches TCP 22 (sshd cannot be reached from any network)' }
     return @{ Ok = $ok; Hits = $hits; Lines = $lines }
 }

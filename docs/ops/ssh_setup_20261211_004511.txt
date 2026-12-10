@@ -1,0 +1,70 @@
+﻿**********************
+Windows PowerShell transcript start
+Start time: 20261211004511
+Username: WHIZDONLIFT-GAT\Administrator
+RunAs User: WHIZDONLIFT-GAT\Administrator
+Configuration Name: 
+Machine: WHIZDONLIFT-GAT (Microsoft Windows NT 10.0.19045.0)
+Host Application: C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\WhizdomLift\scripts\setup_ssh_tailscale.ps1
+Process ID: 8904
+PSVersion: 5.1.19041.4648
+PSEdition: Desktop
+PSCompatibleVersions: 1.0, 2.0, 3.0, 4.0, 5.0, 5.1.19041.4648
+BuildVersion: 10.0.19041.4648
+CLRVersion: 4.0.30319.42000
+WSManStackVersion: 3.0
+PSRemotingProtocolVersion: 2.3
+SerializationVersion: 1.1.0.1
+**********************
+elevated as WHIZDONLIFT-GAT\Administrator on WHIZDONLIFT-GAT; tailnet range 100.64.0.0/10; keys from C:\Users\Administrator\.ssh\peers
+
+== 1. OpenSSH Server
+installing OpenSSH.Server~~~~0.0.1.0 (state NotPresent) from Windows Update - this can take a few minutes...
+installed: sshd.exe 7.7.2.3
+
+== 2. Firewall: TCP 22 from 100.64.0.0/10 only
+narrowed the existing rule OpenSSH-Server-In-TCP to remote 100.64.0.0/10
+    profile Domain: enabled=True, default inbound=Block
+    profile Private: enabled=True, default inbound=Block
+    profile Public: enabled=True, default inbound=Block
+    rule {D2E7EC6E-D1A2-4E23-9D6E-7037008B518C} [@{microsoft.windowscommunicationsapps_17.8827.22055.0_x64__8wekyb3d8bbwe?ms-resource://microsoft.windowscommunicationsapps/hxoutlookintl/AppManifest_OutlookDesktop_DisplayName}] profile=Any remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {4B10EF6A-DA91-4CAE-A291-8C358C42BD44} [@{Microsoft.WindowsStore_11712.1001.23.0_x64__8wekyb3d8bbwe?ms-resource://Microsoft.WindowsStore/Resources/StoreTitle}] profile=Any remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {477C388D-AF4E-47FE-A33D-4038240CE1DC} [@{Microsoft.Windows.Photos_2018.18011.15918.0_x64__8wekyb3d8bbwe?ms-resource://Microsoft.Windows.Photos/Resources/AppStoreName}] profile=Any remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {3CD8125A-0E78-40E8-9AED-297276A0378D} [@{Microsoft.MicrosoftEdge_42.17134.1.0_neutral__8wekyb3d8bbwe?ms-resource://Microsoft.MicrosoftEdge/Resources/AppName}] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {7D07700B-A60B-4A09-8AC5-339EE1846CE2} [@{Microsoft.Windows.Cortana_1.10.7.17134_neutral_neutral_cw5n1h2txyewy?ms-resource://Microsoft.Windows.Cortana/resources/PackageDisplayName}] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {AFB73203-1E20-4344-BFF7-1875A6AD292D} [Work or school account] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {678879CD-DC48-44B4-AD6A-E87727F7E9B8} [Your account] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {C32C7933-DB8D-4A33-8CCF-60BBC19ADA94} [Your account] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {94D9B0E4-FCC0-457F-B993-F8D404737F5A} [Your account] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {83E6F957-7779-431C-A6B8-7060BDE17A92} [Work or school account] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {47C74302-7BC5-43C4-869C-28A9A6C21B8D} [Windows Feature Experience Pack] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {FD191021-5865-4D43-A68D-39AA593B5227} [Start] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {99D0C3E3-8C36-4048-947E-77C11648B3FA} [Windows Search] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {6AA1FA4E-A3F4-41ED-8437-E190EF98040A} [Desktop App Web Viewer] profile=Domain, Private, Public remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {BE0F31D5-EEA9-4216-BF2C-464BC8CAEBE8} [Windows Security] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {C77103B3-9134-4B67-8EC5-E4A6B26364C7} [Skype] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {2B2AFCA6-0C5C-4519-AAC0-13DF32342962} [Microsoft Sticky Notes] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {4D9EFCC7-71C2-4D5D-AC95-99E742417EBA} [OneNote for Windows 10] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {DC5E30B1-EAF3-420A-84EE-0C7C6A388F2E} [Print 3D] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {2CEF1EF2-97BB-4F35-9C98-2F6A59066E6B} [MSN Weather] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {0B43412C-160C-49F5-916C-5A068B68F6BC} [Mail and Calendar] profile=Domain, Private, Public remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {E5CCC27A-DF51-46D1-B86D-45CE1A5617C3} [Feedback Hub] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {0DFAD2D9-56D9-40FF-B99F-6701035E2D8D} [Solitaire & Casual Games] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {18E068C0-D98D-4477-8E01-18F95038FAF8} [Movies & TV] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {E8153891-CAB3-4AD4-8D83-80C09D05CB60} [Game Bar] profile=Domain, Private, Public remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {6374C570-664B-46C2-9167-47E1B3E3865E} [Windows Clock] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {6D2E7BC5-28A4-413F-A463-748F594B9406} [Windows Media Player] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {3C827D01-4483-4924-A942-40F36706C00D} [Store Experience Host] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {1508166A-2417-4885-BA8E-6F7E0E67F3F4} [Windows Camera] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {FCE472BE-69A5-48E6-93C0-DB35CACBACFC} [App Installer] profile=Domain, Private remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {FDB0360F-BC04-4F9C-9C4D-FB0D3C759B23} [Microsoft Store] profile=Domain, Private, Public remote=Any local=Any -> OPEN BEYOND THE TAILNET
+    rule {2B88BD6C-B764-408E-A669-3522037F7F7E} [Tailscale-In] profile=Domain, Private remote=Any local=100.101.11.89 -> only to the Tailscale address
+    rule {84AF9E77-ACBC-43EE-BFD3-E5E09355E268} [Tailscale-In] profile=Domain, Private remote=Any local=fd7a:115c:a1e0::9e2c:b5a -> OPEN BEYOND THE TAILNET
+    rule OpenSSH-Server-In-TCP [OpenSSH SSH Server (sshd)] profile=Any remote=100.64.0.0/255.192.0.0 local=Any -> remote inside the tailnet
+
+FAIL: TCP 22 can still be reached from outside the tailnet (rules marked above) - sshd was NOT started. Narrow or disable those rules, then run again.
+Nothing after this point was done.
+**********************
+Windows PowerShell transcript end
+End time: 20261211004722
+**********************
