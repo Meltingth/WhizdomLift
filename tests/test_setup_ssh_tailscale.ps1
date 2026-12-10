@@ -1,4 +1,6 @@
 # Tests for the pure helpers of scripts/setup_ssh_tailscale.ps1 - no elevation, changes nothing.
+# Addresses are documentation values (100.64.0.x inside the tailnet range, 192.0.2.x TEST-NET-1)
+# and the keys are synthetic: this repo is public, so no real machine's values belong here.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_setup_ssh_tailscale.ps1
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -18,18 +20,18 @@ ok ((Get-PrefixLength '255.192.0.0') -eq 10) 'dotted mask 255.192.0.0 = /10'
 ok ((Get-PrefixLength '10') -eq 10) 'prefix 10'
 ok ((Get-PrefixLength '255.255.255.255') -eq 32) 'host mask = /32'
 ok ($null -eq (Get-PrefixLength '255.0.255.0')) 'non-contiguous mask refused'
-foreach ($in in @('100.101.11.89', '100.91.122.61', '100.64.0.0', '100.127.255.255', '100.64.0.0/10',
-                  '100.64.0.0/255.192.0.0', '100.101.11.89/32', '100.101.11.89/255.255.255.255',
+foreach ($in in @('100.64.0.10', '100.64.0.20', '100.64.0.0', '100.127.255.255', '100.64.0.0/10',
+                  '100.64.0.0/255.192.0.0', '100.64.0.10/32', '100.64.0.10/255.255.255.255',
                   '100.64.0.1-100.127.255.254')) {
     ok (Test-InRange $in $R) "inside the tailnet: $in"
 }
-foreach ($out in @('Any', 'LocalSubnet', 'DNS', '*', '', '192.168.1.99', '100.63.255.255', '100.128.0.0',
+foreach ($out in @('Any', 'LocalSubnet', 'DNS', '*', '', '192.0.2.10', '100.63.255.255', '100.128.0.0',
                    '100.0.0.0/8', '100.64.0.0/9', '0.0.0.0/0', '100.64.0.1-100.128.0.1', '100.127.0.0-100.64.0.0',
                    'fd7a:115c:a1e0::1', '10.0.0.0/255.0.0.0', 'garbage')) {
     ok (-not (Test-InRange $out $R)) "outside the tailnet: '$out'"
 }
-ok (Test-AllInRange @('100.91.122.61', '100.101.11.89') $R) 'all entries inside'
-ok (-not (Test-AllInRange @('100.91.122.61', 'Any') $R)) 'one outside entry makes the rule open'
+ok (Test-AllInRange @('100.64.0.20', '100.64.0.10') $R) 'all entries inside'
+ok (-not (Test-AllInRange @('100.64.0.20', 'Any') $R)) 'one outside entry makes the rule open'
 ok (-not (Test-AllInRange @() $R)) 'no entries is not "inside"'
 $threw = $false; try { Test-InRange '1.2.3.4' 'nonsense' | Out-Null } catch { $threw = $true }
 ok $threw 'a malformed range throws instead of answering'
@@ -48,9 +50,20 @@ ok (-not (Test-ReachesSshd 'TCP' 'Any' 'C:\Program Files\Tailscale\tailscaled.ex
 ok (-not (Test-ReachesSshd 'TCP' @('RPC', 'RPCEPMap') 'Any')) 'RPC keywords'
 ok (-not (Test-ReachesSshd 'ICMPv4' 'Any' 'Any')) 'ICMP'
 
+# --- interfaces that make local-address scoping untrustworthy ---------------
+function If_([string] $alias, [string] $weak, [string] $fwd) { [pscustomobject] @{ InterfaceAlias = $alias; WeakHostReceive = $weak; Forwarding = $fwd } }
+$clean = @((If_ 'Ethernet 4' 'Disabled' 'Disabled'), (If_ 'Wi-Fi 2' 'Disabled' 'Disabled'), (If_ 'Tailscale' 'Disabled' 'Disabled'))
+ok (@(Get-UntrustedInterfaces $clean).Count -eq 0) 'strong host everywhere -> nothing untrusted'
+$u = @(Get-UntrustedInterfaces @((If_ 'Ethernet 4' 'Disabled' 'Enabled'), (If_ 'Wi-Fi 2' 'Disabled' 'Disabled')))
+ok ($u.Count -eq 1 -and $u[0].InterfaceAlias -eq 'Ethernet 4') 'forwarding on a LAN interface makes it untrusted' ($u.InterfaceAlias -join ',')
+$u = @(Get-UntrustedInterfaces @((If_ 'Wi-Fi 2' 'Enabled' 'Disabled')))
+ok ($u.Count -eq 1) 'weak host receive on a LAN interface makes it untrusted'
+$u = @(Get-UntrustedInterfaces @((If_ 'Tailscale' 'Enabled' 'Enabled'), (If_ 'Loopback Pseudo-Interface 1' 'Enabled' 'Enabled')))
+ok ($u.Count -eq 0) "Tailscale's own adapter and loopback do not count"
+
 # --- staged keys -------------------------------------------------------------
-$k = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKGku+EIuTYTR7DTjDVb/alMUiae8pf7ARPFzQQDG57Z apisi@whizdomlift-dell-platform-server-2026-12-11'
-$kf = 'from="100.91.122.61" ' + $k
+$k = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA user@example-a'
+$kf = 'from="100.64.0.20" ' + $k
 $r = Get-KeyLines ($kf + "`r`n")
 ok ($r.Keys.Count -eq 1 -and $r.Keys[0] -eq $kf -and -not $r.Errors.Count) 'from= pinned key accepted, CRLF stripped' ($r.Keys -join '|')
 $r = Get-KeyLines ("# Dell`n`n" + $k + "`n")
@@ -59,7 +72,7 @@ $r = Get-KeyLines ('command="whoami" ' + $k)
 ok ($r.Keys.Count -eq 0 -and $r.Errors.Count -eq 1) 'command= option refused (ssh-keygen -lf accepts it, so the script must)'
 $r = Get-KeyLines ('no-pty ' + $k)
 ok ($r.Keys.Count -eq 0 -and $r.Errors.Count -eq 1) 'other options refused'
-$r = Get-KeyLines ('from="100.91.122.61 , x" ' + $k)
+$r = Get-KeyLines ('from="100.64.0.20 , x" ' + $k)
 ok ($r.Keys.Count -eq 0) 'from= with spaces refused'
 $r = Get-KeyLines "-----BEGIN OPENSSH PRIVATE KEY-----`nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=`n-----END OPENSSH PRIVATE KEY-----`n"
 ok ($r.Keys.Count -eq 0 -and $r.Errors[0] -match 'PRIVATE key') 'a private key is refused outright' ($r.Errors -join '|')
@@ -72,7 +85,7 @@ ok ($r.Keys.Count -eq 0) 'non-base64 blob refused'
 ok ((Get-KeyBlob $kf) -eq ($k -split ' ')[1]) 'blob read past from='
 ok ((Get-KeyBlob $k) -eq ($k -split ' ')[1]) 'blob without options'
 
-$g = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIESh24WRuXMRcIOHu3ivj9o/vd35tCBltS9VHYTW66DW administrator@whizdomlift-gateway'
+$g = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB admin@example-b'
 $m = @(Merge-KeyLines @($g, $k) @($kf))
 ok ($m.Count -eq 2 -and $m[0] -eq $g -and $m[1] -eq $kf) 're-staging a key replaces its line in place (adds from=)' ($m -join ' | ')
 $m = @(Merge-KeyLines @() @($kf))

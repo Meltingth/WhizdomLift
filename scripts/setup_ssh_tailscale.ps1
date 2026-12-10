@@ -20,9 +20,11 @@
          source outside the tailnet stops the script before sshd starts. A rule counts as
          tailnet-only when all its remote addresses are inside -TailnetRange, or all its LOCAL
          addresses are (traffic addressed to the Tailscale IP only arrives through the tunnel -
-         Windows' strong host model - which is why the check also fails if any interface has weak
-         host receive enabled). Tailscale's own Windows rule, which admits everything addressed
-         to the Tailscale IP, is of the second kind; the tailnet policy filters that traffic.
+         Windows' strong host model). A LAN interface with weak host receive OR IP forwarding
+         enabled accepts packets addressed to another local IP, so then local scoping is not
+         trusted (forwarding point raised by the Dell session, 11 Dec). Tailscale's own Windows
+         rule, which admits everything addressed to the Tailscale IP, is of the second kind; the
+         tailnet policy filters that traffic.
       3. Starts sshd once so it creates C:\ProgramData\ssh with its own ACLs and host keys, and
          stops it again (a second or two, already tailnet-only). Skipped when the keys exist.
       4. Puts a managed block at the TOP of sshd_config - for each keyword sshd uses the first
@@ -168,6 +170,15 @@ function Test-ReachesSshd($protocol, $localPorts, [string] $program) {
     return ($program -eq '' -or $program -eq 'Any' -or $program -like '*\sshd.exe')
 }
 
+function Get-UntrustedInterfaces($interfaces) {
+    # Interfaces that would accept a packet addressed to ANOTHER local IP (the Tailscale one):
+    # weak host receive, or forwarding (Windows applies the strong host model only to
+    # non-forwarding interfaces). Tailscale's own adapter and loopback do not matter here.
+    return @($interfaces | Where-Object {
+        ([string] $_.WeakHostReceive -eq 'Enabled' -or [string] $_.Forwarding -eq 'Enabled') -and
+        [string] $_.InterfaceAlias -notlike 'Tailscale*' -and [string] $_.InterfaceAlias -notlike 'Loopback*' })
+}
+
 function Get-KeyLines([string] $text) {
     # -> @{ Keys = lines that are clean public keys; Errors = why the others are not }
     $keys = @(); $errors = @()
@@ -258,11 +269,10 @@ function Get-FirewallVerdict([string] $range) {
             $ok = $false; $lines += "   !! profile $($p.Name) lets inbound traffic in regardless of the rules"
         }
     }
-    # A LAN interface with weak host receive would accept packets addressed to the Tailscale IP;
-    # Tailscale's own adapter and loopback do not matter for that.
-    $weak = @(Get-NetIPInterface -AddressFamily IPv4 | Where-Object {
-        [string] $_.WeakHostReceive -eq 'Enabled' -and $_.InterfaceAlias -notlike 'Tailscale*' -and $_.InterfaceAlias -notlike 'Loopback*' })
-    foreach ($w in $weak) { $lines += "   (interface $($w.InterfaceAlias) has weak host receive ON)" }
+    $weak = @(Get-UntrustedInterfaces (Get-NetIPInterface -AddressFamily IPv4))
+    foreach ($w in $weak) {
+        $lines += "   (interface $($w.InterfaceAlias): weak host receive $($w.WeakHostReceive), forwarding $($w.Forwarding) - rules scoped only by local address are not trusted)"
+    }
     $ports = @{}; foreach ($f in Get-NetFirewallPortFilter -All -PolicyStore ActiveStore) { $ports[$f.InstanceID] = $f }
     $addrs = @{}; foreach ($f in Get-NetFirewallAddressFilter -All -PolicyStore ActiveStore) { $addrs[$f.InstanceID] = $f }
     $apps  = @{}; foreach ($f in Get-NetFirewallApplicationFilter -All -PolicyStore ActiveStore) { $apps[$f.InstanceID] = $f }
