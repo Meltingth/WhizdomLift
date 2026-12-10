@@ -44,6 +44,11 @@
       6. Sets sshd to Automatic, starts (or restarts) it, and prints the host key fingerprints to
          compare with the peer before it trusts this machine.
 
+    Exit codes: 0 ready, everything verified (needs elevation) / 1 refused: not elevated, or an SSH
+    session / 2 -Check without elevation: nothing wrong in what it could read, but the firewall,
+    effective config and keys were not verified / 3 setup stopped (see FAIL) / 4 not ready /
+    5 Windows needs a restart to finish installing OpenSSH.
+
     What it does NOT touch: the lift captures, any COM port, Tailscale or its policy.
     Refuses to run the setup inside an SSH session (step 6 restarts sshd, which would cut that
     session off half way). Every setup run writes a transcript: docs\ops\ssh_setup_<date>_<time>.txt
@@ -283,7 +288,9 @@ function Invoke-Native([string] $exe, [string[]] $arguments) {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $out = & $exe @arguments 2>&1 | Out-String
+        # stderr lines arrive as ErrorRecords; keep their text, not PowerShell's error decoration
+        $out = & $exe @arguments 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { $_ } } | Out-String
         return @{ Code = $LASTEXITCODE; Out = $out.Trim() }
     } finally { $ErrorActionPreference = $prev }
 }
@@ -383,7 +390,11 @@ function Show-Summary([bool] $elevated) {
     } else { $ok = $false; $notes += 'no sshd_config yet'; Write-Host 'sshd_config:             missing' }
 
     if ($elevated) {
-        $t = Invoke-Native $sshdExe @('-T')
+        # OpenSSH 7.7 (this Windows 10 build) refuses -T on a config with a Match block unless it is
+        # told which connection to evaluate (second elevated run, 11 Dec). Settings outside Match do
+        # not depend on it; the spec is the logged-on administrator from a tailnet address.
+        $spec = 'user={0},host=localhost,addr=100.64.0.1' -f $env:USERNAME
+        $t = Invoke-Native $sshdExe @('-T', '-C', $spec)
         if ($t.Code -ne 0) { $ok = $false; $notes += 'sshd -T failed'; Write-Host "sshd -T failed: $($t.Out)" }
         else {
             $eff = @{}
@@ -417,7 +428,8 @@ function Show-Summary([bool] $elevated) {
     Write-Host 'host key fingerprints (send these to the peer to compare before it connects):'
     foreach ($pub in @(Get-ChildItem -LiteralPath $sshDir -Filter 'ssh_host_*_key.pub' -ErrorAction SilentlyContinue)) {
         $fp = Invoke-Native $keygen @('-lf', $pub.FullName)
-        Write-Host "    $($fp.Out)"
+        if ($fp.Code -eq 0) { Write-Host "    $($fp.Out)" }
+        else { Write-Host "    $($pub.Name): readable only with elevation" }
     }
     Write-Host ''
     if ($ok -and $elevated) { Write-Host 'READY: key-only sshd, reachable from the tailnet only, with the keys above authorized.' }
@@ -433,7 +445,8 @@ $elevated = ([Security.Principal.WindowsPrincipal] $identity).IsInRole([Security
 
 if ($Check) {
     Show-Summary $elevated | Out-Null
-    if ($script:summaryOk -eq $true) { exit 0 } else { exit 4 }
+    if ($script:summaryOk -ne $true) { exit 4 }
+    if ($elevated) { exit 0 } else { exit 2 }     # 2: nothing wrong seen, but not everything could be read
 }
 if (-not $elevated) {
     Write-Host 'NOT ELEVATED - nothing was changed.'
