@@ -60,14 +60,21 @@ ok("7" not in landings and "19" not in landings, "floors 7 and 19 skipped")
 nums = [int(x) for x in landings[1:]]
 ok(nums == sorted(nums) and len(set(nums)) == len(nums), "floor numbers rise with the code")
 # Lift 5 lands at code 9 (the floor-7 level) and never at 4 or 11, so its
-# codes up to 11 are the passenger levels; above that, every floor it can be.
+# codes up to 11 are the passenger levels; from 12 up it also has floor 19, so
+# floor = code - 3. Parked by hand 10 Dec 2026: 7, 19, 18, 20 -> 9, 22, 21, 23.
 for lift, code, want in ((5, 1, "B1"), (5, 2, "1"), ("E", 2, "1"), (5, 3, "2"), (5, 4, None),
-                         (5, 8, "6"), (5, 9, "7"), (5, 10, "8"), (5, 11, None), (5, 12, "~9"),
-                         (5, 13, "~9/10"), (5, 47, "44"), (5, 46, "~43"), (5, 35, "~32/33"),
-                         (5, 22, "~18/19/20"), (5, 0, None), (5, 48, None),
-                         ("lift 5", 45, "~42/43")):
+                         (5, 8, "6"), (5, 9, "7"), (5, 10, "8"), (5, 11, None), (5, 12, "9"),
+                         (5, 13, "10"), (5, 21, "18"), (5, 22, "19"), (5, 23, "20"),
+                         (5, 35, "32"), (5, 46, "43"), (5, 47, "44"), (5, 0, None),
+                         (5, 48, None), (5, 63, None), ("lift 5", 45, "42")):
     ok(floor_label(code, lift) == want, "Lift %s code %d -> %r" % (lift, code, want),
        floor_label(code, lift))
+svc = [floor_label(c, 5) for c in range(0, 64) if floor_label(c, 5)]
+ok(svc == ["B1"] + [str(f) for f in range(1, 45)],
+   "Lift 5 has 45 landings: B1 and every floor 1-44 once, in code order", svc)
+ok(not any("~" in x for x in svc), "no Lift 5 floor is approximate any more", svc)
+ok([floor_label(c, 5) for c in range(12, 22)] == [floor_label(c, 2) for c in range(12, 22)],
+   "Lift 5 codes 12-21 name the same floors as the passenger lifts (9-18)")
 
 # --- read_tail --------------------------------------------------------------
 open("tail.txt", "wb").write(b"aaa\nbbb\nccc\n")
@@ -384,12 +391,17 @@ r = run(L, N)
 ok(not r["safety_closed"] and r["safety_open_since"] == S(N - mins(3))
    and not r["safety_since_at_least"], "SAFETY open since the row", r)
 
-# 11. Lift 5: approximate floor names above code 11
+# 11. Lift 5: its own floor names above code 11 (floor 19 is code 22)
 L = Log(5, N - hrs(1))
 L.row(N - mins(10), 35, 17)
 L.beacons(N - mins(9), N - sec(10))
 r = run(L, N)
-ok(r["floor"] == "~32/33" and r["problems"] == [], "Lift 5 code 35 -> ~32/33, not a problem", r)
+ok(r["floor"] == "32" and r["problems"] == [], "Lift 5 code 35 -> 32, not a problem", r)
+L = Log(5, N - hrs(1))
+L.row(N - mins(10), 22, 17)
+L.beacons(N - mins(9), N - sec(10))
+r = run(L, N)
+ok(r["floor"] == "19" and r["code"] == 22, "Lift 5 parked at code 22 is floor 19", r)
 
 # 11b. "now" taken before the log got its newest lines (main() takes it once,
 # before the slow process check): times must not slide early by the gap.

@@ -95,15 +95,14 @@ CODE_TO_LABEL = {1: "B1", 2: "1", 12: "9", 22: "20", 28: "26", 34: "32",
 # It reproduces every calibration point above.
 #
 # Lift 5 (the service lift) reaches code 47, one level more than the
-# passenger lifts. Below code 12 it has the passenger levels: it never stops at
-# codes 4 and 11 either, but it does land at code 9 - the floor-7 level the
-# passenger lifts pass through (2,003 stops with SAFETY closed against 0 at 4
-# and 11, Sep-Dec 2026). Its top, code 47, is floor 44: the blind test of
-# 12 Sep parked there when sent to 44. So its extra level is at some code from
-# 12 to 46, not yet located (CLAUDE.md 3.4 - the leading guess is floor 19, the
-# one floor with no passenger code at all, which would make it code 22). Until
-# then a code from 12 to 46 names every floor it can be: "~32/33", "~18/19/20"
-# at 22, "~43" at 46.
+# passenger lifts: it also lands at floor 19, which the passenger lifts have no
+# code for at all. Below code 12 it has the passenger levels (it never stops at
+# codes 4 and 11 either) and it lands at code 9 as well - the floor-7 level the
+# passenger lifts pass through. From code 12 up every code is a landing and
+# floor = code - 3: 12 = 9, 21 = 18, 22 = 19, 23 = 20, 47 = 44.
+# Parked there by hand 10 Dec 2026 18:17-18:21: floors 7, 19, 18, 20 read codes
+# 9, 22, 21, 23; the blind test of 12 Sep parked at 47 when sent to 44
+# (CLAUDE.md 3.4).
 SERVICE_LIFTS = {5}
 TOP_CODE = {"passenger": 46, "service": 47}
 
@@ -129,16 +128,9 @@ def _service_floor(code):
         return "7"
     if code <= 11:
         return _passenger_floor(code)     # None for 0, 4 and 11
-    if code == TOP_CODE["service"]:
-        return "44"
-    if code > TOP_CODE["service"]:
-        return None
-    # The extra level sits at some code e from 12 to 46: below e the code is
-    # the passenger one, above it one less, and at e it is the extra level.
-    names = [_passenger_floor(code - 1) if code > 12 else None,
-             "19" if code == 22 else None,
-             _passenger_floor(code) if code < 46 else None]
-    return "~" + "/".join(n for n in names if n)
+    if code <= TOP_CODE["service"]:
+        return str(code - 3)              # 12 = 9 ... 22 = 19 ... 47 = 44
+    return None                           # 48-63: no landing
 
 
 def floor_label(code, lift=None):

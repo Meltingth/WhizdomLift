@@ -39,8 +39,8 @@ How it gets there, and why:
   the board confirmed it.
 - Whether the capture is healthy is capture_status.check()'s own answer, not a
   second opinion computed differently here (6.15).
-- Floor names come from lift_decode.floor_label(). Lift 5's are approximate
-  from code 12 to 46 until its extra level is located (CLAUDE.md 3.4).
+- Floor names come from lift_decode.floor_label(), Lift 5's own table
+  included (it also lands at floor 19 - CLAUDE.md 3.4).
 """
 from __future__ import annotations
 
