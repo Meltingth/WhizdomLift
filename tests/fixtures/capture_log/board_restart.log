@@ -1,0 +1,26 @@
+# lift: 9
+
+===== capture started 2001-01-01 12:00:00  lift=9  port=COM99 =====
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:00:12 ---
+--- listening (one-way) 12:00:12 ---
+12:00:24.999  1500024804  FFFFFFCFF7FFF  D17,D26,D27
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:00:42 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:01:12 ---
+12:01:25.471  1500084804  FFFFFFCFF7FFF  D17,D26,D27
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:01:42 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:02:12 ---
+12:02:25.943  1500144804  FFFFFFCFF7FFF  D17,D26,D27
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:02:43 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:08:20 ---
+--- board restarted (clock went backwards: 1500144804 -> 89) 12:08:20 ---
+12:08:20.090          89  FFFFFFD7F7FFF  D17,D25,D27
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:08:24 ---
+--- board restarted (board advanced 0ms while 4000ms of real time passed: 89 -> 89) 12:08:24 ---
+12:08:24.090          89  FFFFFFD7F7FFF  D17,D25,D27
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:08:54 ---
+12:09:24.472       60000  FFFFFFD7F7FFF  D17,D25,D27
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:09:24 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:09:54 ---
+12:10:24.944      120000  FFFFFFD7F7FFF  D17,D25,D27
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:10:24 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:10:55 ---

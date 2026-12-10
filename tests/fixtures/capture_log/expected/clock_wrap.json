@@ -1,0 +1,60 @@
+{
+ "fixture": "clock_wrap.log",
+ "sha256": "c40f696819993fabf9f326c749353d8c2e8065983c91cb3b71f2ce38730862b2",
+ "read_as_of": "2001-01-01 12:05:43",
+ "data_rows_in_newest_session": 6,
+ "states_after_250ms_per_pin_debounce": [
+  {
+   "from": "2001-01-01 12:00:19.999",
+   "from_row_stamp": "12:00:19.999",
+   "board_ms": 4294837139,
+   "code": 23,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D24",
+    "D25",
+    "D26",
+    "D28"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:03:21.415",
+   "from_row_stamp": "12:03:21.415",
+   "board_ms": 49843,
+   "code": 23,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D24",
+    "D25",
+    "D26",
+    "D28"
+   ]
+  }
+ ],
+ "unheard_stretches": [],
+ "status_at_read_time": {
+  "session_started": "2001-01-01 12:00:00",
+  "hearing": true,
+  "live": true,
+  "code": 23,
+  "running": false,
+  "direction": null,
+  "since": "2001-01-01 12:00:19",
+  "since_at_least": true,
+  "safety_closed": true,
+  "last_heard": "2001-01-01 12:05:41",
+  "as_of": "2001-01-01 12:05:43",
+  "problems": [],
+  "stops": [],
+  "unheard_behind_what_is_shown": []
+ },
+ "status_at_earlier_read_times": []
+}

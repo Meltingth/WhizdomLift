@@ -1,0 +1,42 @@
+{
+ "fixture": "logger_restart.log",
+ "sha256": "e6e8c196f97280436ba31705b648aae0f9d70697c5424171e15f95016d9cadfc",
+ "read_as_of": "2001-01-01 12:06:53",
+ "data_rows_in_newest_session": 3,
+ "states_after_250ms_per_pin_debounce": [
+  {
+   "from": "2001-01-01 12:04:32.598",
+   "from_row_stamp": "12:04:32.598",
+   "board_ms": 2500270471,
+   "code": 35,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D24",
+    "D25",
+    "D29"
+   ]
+  }
+ ],
+ "unheard_stretches": [],
+ "status_at_read_time": {
+  "session_started": "2001-01-01 12:03:20",
+  "hearing": true,
+  "live": true,
+  "code": 35,
+  "running": false,
+  "direction": null,
+  "since": "2001-01-01 12:04:32",
+  "since_at_least": true,
+  "safety_closed": true,
+  "last_heard": "2001-01-01 12:06:51",
+  "as_of": "2001-01-01 12:06:53",
+  "problems": [],
+  "stops": [],
+  "unheard_behind_what_is_shown": []
+ },
+ "status_at_earlier_read_times": []
+}

@@ -1,0 +1,42 @@
+# lift: 9
+
+===== capture started 2001-01-01 12:00:00  lift=9  port=COM99 =====
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:00:07 ---
+--- listening (one-way) 12:00:07 ---
+12:00:33.000  1200032742  FFFFFFF7F7FFF  D17,D25
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:00:37 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:01:07 ---
+12:01:33.472  1200092742  FFFFFFF7F7FFF  D17,D25
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:01:37 ---
+--- link lost 12:02:00: GetOverlappedResult failed (PermissionError(13, 'Access is denied.', None, 5)) ---
+--- searching for Lift 9: COM97=claimed 12:02:03 ---
+--- searching for Lift 9: COM97=claimed 12:03:05 ---
+--- searching for Lift 9: COM97=claimed COM98=9 12:03:38 ---
+--- rebound to COM98 (was COM99) 12:03:38 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:04:08 ---
+--- listening (one-way) 12:04:08 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:04:39 ---
+12:04:40.944  1200278752  FFFFFFEBF7FFF  D17,D24,D26
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:05:09 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:05:39 ---
+12:05:41.416  1200338752  FFFFFFEBF7FFF  D17,D24,D26
+--- link lost 12:06:00: ClearCommError failed (PermissionError(13, 'Access is denied.', None, 5)) ---
+--- link lost 12:06:03: could not open port 'COM98': PermissionError(13, 'Access is denied.', None, 5) ---
+--- link lost 12:06:06: could not open port 'COM98': PermissionError(13, 'Access is denied.', None, 5) ---
+--- link lost 12:06:09: could not open port 'COM98': PermissionError(13, 'Access is denied.', None, 5) ---
+--- link lost 12:06:12: could not open port 'COM98': PermissionError(13, 'Access is denied.', None, 5) ---
+--- link lost 12:06:15: could not open port 'COM98': PermissionError(13, 'Access is denied.', None, 5) ---
+--- link lost 12:06:18: could not open port 'COM98': PermissionError(13, 'Access is denied.', None, 5) ---
+--- link lost 12:06:21: could not open port 'COM98': PermissionError(13, 'Access is denied.', None, 5) ---
+--- link lost 12:06:24: could not open port 'COM98': PermissionError(13, 'Access is denied.', None, 5) ---
+--- link lost 12:06:27: could not open port 'COM98': PermissionError(13, 'Access is denied.', None, 5) ---
+--- link lost 12:06:30: could not open port 'COM98': PermissionError(13, 'Access is denied.', None, 5) ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:06:40 ---
+--- listening (one-way) 12:06:40 ---
+12:06:41.887  1200398752  FFFFFFEBF7FFF  D17,D24,D26
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:07:10 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:07:40 ---
+12:07:42.359  1200458752  FFFFFFEBF7FFF  D17,D24,D26
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:08:10 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:08:41 ---
+12:08:42.831  1200518752  FFFFFFEBF7FFF  D17,D24,D26

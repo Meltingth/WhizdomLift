@@ -1,0 +1,19 @@
+# lift: 9
+
+===== capture started 2001-01-01 12:00:00  lift=9  port=COM99 =====
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:00:05 ---
+--- listening (one-way) 12:00:05 ---
+12:00:09.999  1400009921  FFFFFFE7F7FFF  D17,D25,D26
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:00:35 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:01:05 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:01:35 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:02:05 ---
+12:02:10.943  1400129921  FFFFFFE7F7FFF  D17,D25,D26
+--- link lost 12:02:30: invalid literal for int() with base 10: '14001x8830' ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:02:36 ---
+--- listening (one-way) 12:02:36 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:03:06 ---
+12:03:31.155  1400209507  FFFFFFE7F7FFF  D17,D25,D26
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:03:36 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:04:06 ---
+===== capture stopped 2001-01-01 12:04:30, 3 changes in 4.5 min, 1 rejected =====

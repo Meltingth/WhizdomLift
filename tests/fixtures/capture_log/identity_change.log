@@ -1,0 +1,27 @@
+# lift: 9
+
+===== capture started 2001-01-01 12:00:00  lift=9  port=COM99 =====
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:00:21 ---
+--- listening (one-way) 12:00:21 ---
+12:00:49.999  1800049609  FFFFFFF7F7FFF  D17,D25
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:00:51 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:01:21 ---
+12:01:50.471  1800109609  FFFFFFF7F7FFF  D17,D25
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:01:51 ---
+--- board restarted (clock went backwards: 1800109609 -> 700002976) 12:02:08 ---
+12:02:08.000   700002976  FFFFFF87F7FFF  D17,D25,D26,D27,D28
+12:02:12.250   700007193  FFFFFF87E7FFF  D17,D18,D25,D26,D27,D28
+12:02:12.250   700007195  FFFFFF87F7FFF  D17,D25,D26,D27,D28
+--- FW IODebug 1.2.2 2026-08-31 LIFT=8 12:02:20 ---
+--- wrong board on COM99: it says Lift 8, this capture is Lift 9 12:02:20 ---
+--- searching for Lift 9: COM97=claimed COM99=8 12:02:50 ---
+--- searching for Lift 9: COM97=claimed COM98=9 COM99=8 12:03:22 ---
+--- rebound to COM98 (was COM99) 12:03:22 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:03:52 ---
+--- listening (one-way) 12:03:52 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:04:22 ---
+12:04:51.886  1800289609  FFFFFFF7F7FFF  D17,D25
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:04:53 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:05:23 ---
+12:05:52.358  1800349609  FFFFFFF7F7FFF  D17,D25
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:05:53 ---

@@ -1,0 +1,25 @@
+# lift: 9
+
+===== capture started 2001-01-01 12:00:00  lift=9  port=AUTO =====
+--- searching for Lift 9 by identity, transmitting nothing (up to 35s per free port) 12:00:00 ---
+--- searching for Lift 9: COM97=claimed 12:00:00 ---
+--- searching for Lift 9: COM97=claimed 12:01:02 ---
+===== capture stopped 2001-01-01 12:01:30, still searching, 0 changes =====
+# lift: 9
+
+===== capture started 2001-01-01 12:02:00  lift=9  port=AUTO =====
+--- searching for Lift 9 by identity, transmitting nothing (up to 35s per free port) 12:02:00 ---
+--- searching for Lift 9: COM97=claimed COM98=9 12:02:14 ---
+--- rebound to COM98 (was AUTO) 12:02:14 ---
+--- link lost 12:02:14: could not open port 'COM98': PermissionError(13, 'Access is denied.', None, 5) ---
+--- COM98 is held by another program - waiting up to 120s for it 12:02:14 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:03:15 ---
+--- listening (one-way) 12:03:15 ---
+12:03:23.132  1600796867  FFFFFFF3F7FFF  D17,D24,D25
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:03:45 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:04:15 ---
+12:04:23.604  1600856867  FFFFFFF3F7FFF  D17,D24,D25
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:04:45 ---
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:05:16 ---
+12:05:24.075  1600916867  FFFFFFF3F7FFF  D17,D24,D25
+--- FW IODebug 1.2.2 2026-08-31 LIFT=9 12:05:46 ---

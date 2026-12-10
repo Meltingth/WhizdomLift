@@ -1,0 +1,88 @@
+{
+ "fixture": "search_at_start.log",
+ "sha256": "b95ad145099e9f0ee941b341bb0521d391fd3604ca9f6c78fb27d52645a803ef",
+ "read_as_of": "2001-01-01 12:05:48",
+ "data_rows_in_newest_session": 3,
+ "states_after_250ms_per_pin_debounce": [
+  {
+   "from": "2001-01-01 12:03:23.132",
+   "from_row_stamp": "12:03:23.132",
+   "board_ms": 1600796867,
+   "code": 3,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D24",
+    "D25"
+   ]
+  }
+ ],
+ "unheard_stretches": [
+  {
+   "from": null,
+   "to": "2001-01-01 12:03:15",
+   "why": "searching for its port, link lost, port held by another program"
+  }
+ ],
+ "status_at_read_time": {
+  "session_started": "2001-01-01 12:02:00",
+  "hearing": true,
+  "live": true,
+  "code": 3,
+  "running": false,
+  "direction": null,
+  "since": "2001-01-01 12:03:23",
+  "since_at_least": true,
+  "safety_closed": true,
+  "last_heard": "2001-01-01 12:05:46",
+  "as_of": "2001-01-01 12:05:48",
+  "problems": [],
+  "stops": [],
+  "unheard_behind_what_is_shown": [
+   {
+    "from": "2001-01-01 12:02:00",
+    "to": "2001-01-01 12:03:15",
+    "secs": 75,
+    "why": "searching for its port, link lost, port held by another program",
+    "from_at_least": false
+   }
+  ]
+ },
+ "status_at_earlier_read_times": [
+  {
+   "read_as_of": "2001-01-01 12:00:45",
+   "why": "the first session, searching",
+   "lines_in_file": 5,
+   "status": {
+    "session_started": "2001-01-01 12:00:00",
+    "hearing": false,
+    "live": false,
+    "problems": [
+     "board not heard yet in this session (searching for its port)",
+     "no position received yet in this session"
+    ],
+    "stops": [],
+    "unheard_behind_what_is_shown": []
+   }
+  },
+  {
+   "read_as_of": "2001-01-01 12:02:26",
+   "why": "the port is held by another logger's probe",
+   "lines_in_file": 15,
+   "status": {
+    "session_started": "2001-01-01 12:02:00",
+    "hearing": false,
+    "live": false,
+    "problems": [
+     "board not heard yet in this session (searching for its port, link lost, port held by another program)",
+     "no position received yet in this session"
+    ],
+    "stops": [],
+    "unheard_behind_what_is_shown": []
+   }
+  }
+ ]
+}

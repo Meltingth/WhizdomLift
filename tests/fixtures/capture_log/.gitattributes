@@ -1,0 +1,3 @@
+# The fixtures are byte-exact copies of what the logger writes (CRLF, and one
+# file that ends without a line end): never let Git translate their line ends.
+*.log -text

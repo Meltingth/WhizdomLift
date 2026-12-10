@@ -1,0 +1,57 @@
+{
+ "fixture": "malformed_frame.log",
+ "sha256": "12c36780cac9dd2c9a7ce0618ab843f833fbd3d869766cde20489da8fdebf081",
+ "read_as_of": "2001-01-01 12:04:07",
+ "data_rows_in_newest_session": 6,
+ "states_after_250ms_per_pin_debounce": [
+  {
+   "from": "2001-01-01 12:00:09.999",
+   "from_row_stamp": "12:00:09.999",
+   "board_ms": 1300009921,
+   "code": 6,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D25",
+    "D26"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:03:05.000",
+   "from_row_stamp": "12:03:05.000",
+   "board_ms": 1300183557,
+   "code": 7,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D24",
+    "D25",
+    "D26"
+   ]
+  }
+ ],
+ "unheard_stretches": [],
+ "status_at_read_time": {
+  "session_started": "2001-01-01 12:00:00",
+  "hearing": true,
+  "live": true,
+  "code": 7,
+  "running": false,
+  "direction": null,
+  "since": "2001-01-01 12:03:05",
+  "since_at_least": false,
+  "safety_closed": true,
+  "last_heard": "2001-01-01 12:04:05",
+  "as_of": "2001-01-01 12:04:07",
+  "problems": [],
+  "stops": [],
+  "unheard_behind_what_is_shown": []
+ },
+ "status_at_earlier_read_times": []
+}

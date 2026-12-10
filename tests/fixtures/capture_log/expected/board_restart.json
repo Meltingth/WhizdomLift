@@ -1,0 +1,114 @@
+{
+ "fixture": "board_restart.log",
+ "sha256": "48cf1933f072f9fab9c3cf24e513df3ab886670a9c5c3e10ee565cb23020a8f8",
+ "read_as_of": "2001-01-01 12:10:57",
+ "data_rows_in_newest_session": 7,
+ "states_after_250ms_per_pin_debounce": [
+  {
+   "from": "2001-01-01 12:00:24.999",
+   "from_row_stamp": "12:00:24.999",
+   "board_ms": 1500024804,
+   "code": 12,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D26",
+    "D27"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:08:20.090",
+   "from_row_stamp": "12:08:20.090",
+   "board_ms": 89,
+   "code": 10,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D25",
+    "D27"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:08:24.090",
+   "from_row_stamp": "12:08:24.090",
+   "board_ms": 89,
+   "code": 10,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D25",
+    "D27"
+   ]
+  }
+ ],
+ "unheard_stretches": [
+  {
+   "from": "2001-01-01 12:02:43",
+   "to": "2001-01-01 12:08:20",
+   "why": "silent, board restarted"
+  },
+  {
+   "from": "2001-01-01 12:08:20",
+   "to": "2001-01-01 12:08:24",
+   "why": "board restarted"
+  }
+ ],
+ "status_at_read_time": {
+  "session_started": "2001-01-01 12:00:00",
+  "hearing": true,
+  "live": true,
+  "code": 10,
+  "running": false,
+  "direction": null,
+  "since": "2001-01-01 12:08:24",
+  "since_at_least": true,
+  "safety_closed": true,
+  "last_heard": "2001-01-01 12:10:55",
+  "as_of": "2001-01-01 12:10:57",
+  "problems": [],
+  "stops": [],
+  "unheard_behind_what_is_shown": [
+   {
+    "from": "2001-01-01 12:08:20",
+    "to": "2001-01-01 12:08:24",
+    "secs": 4,
+    "why": "board restarted",
+    "from_at_least": false
+   }
+  ]
+ },
+ "status_at_earlier_read_times": [
+  {
+   "read_as_of": "2001-01-01 12:05:00",
+   "why": "during the silence: nothing heard since 12:02:43",
+   "lines_in_file": 13,
+   "status": {
+    "session_started": "2001-01-01 12:00:00",
+    "hearing": false,
+    "live": false,
+    "code": 12,
+    "running": false,
+    "direction": null,
+    "since": "2001-01-01 12:00:24",
+    "since_at_least": true,
+    "safety_closed": true,
+    "last_heard": "2001-01-01 12:02:43",
+    "as_of": "2001-01-01 12:02:43",
+    "problems": [
+     "board not heard for 2m17s (silent)"
+    ],
+    "stops": [],
+    "unheard_behind_what_is_shown": []
+   }
+  }
+ ]
+}

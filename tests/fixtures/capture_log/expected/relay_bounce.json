@@ -1,0 +1,109 @@
+{
+ "fixture": "relay_bounce.log",
+ "sha256": "32c856a9098d58ebaba29253ab63fffd38ba0a53932b9f33a37b8d8adc756ce5",
+ "read_as_of": "2001-01-01 12:04:44",
+ "data_rows_in_newest_session": 30,
+ "states_after_250ms_per_pin_debounce": [
+  {
+   "from": "2001-01-01 12:00:19.999",
+   "from_row_stamp": "12:00:19.999",
+   "board_ms": 2000019843,
+   "code": 45,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D24",
+    "D26",
+    "D27",
+    "D29"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:02:59.300",
+   "from_row_stamp": "12:02:59.300",
+   "board_ms": 2000177901,
+   "code": 45,
+   "running": false,
+   "safety_closed": false,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D24",
+    "D26",
+    "D27",
+    "D29"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:02:59.982",
+   "from_row_stamp": "12:02:59.982",
+   "board_ms": 2000178578,
+   "code": 45,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D24",
+    "D26",
+    "D27",
+    "D29"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:04:21.070",
+   "from_row_stamp": "12:04:21.070",
+   "board_ms": 2000259033,
+   "code": 45,
+   "running": false,
+   "safety_closed": false,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D24",
+    "D26",
+    "D27",
+    "D29"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:04:21.070",
+   "from_row_stamp": "12:04:21.070",
+   "board_ms": 2000259295,
+   "code": 45,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D24",
+    "D26",
+    "D27",
+    "D29"
+   ]
+  }
+ ],
+ "unheard_stretches": [],
+ "status_at_read_time": {
+  "session_started": "2001-01-01 12:00:00",
+  "hearing": true,
+  "live": true,
+  "code": 45,
+  "running": false,
+  "direction": null,
+  "since": "2001-01-01 12:00:19",
+  "since_at_least": true,
+  "safety_closed": true,
+  "last_heard": "2001-01-01 12:04:42",
+  "as_of": "2001-01-01 12:04:44",
+  "problems": [],
+  "stops": [],
+  "unheard_behind_what_is_shown": []
+ },
+ "status_at_earlier_read_times": []
+}

@@ -1,0 +1,588 @@
+{
+ "fixture": "normal_trip.log",
+ "sha256": "8a1e7fa8cc57c29bf552b184ca6e54e06c3f7c9059594b2d3b075faea8b957c8",
+ "read_as_of": "2001-01-01 12:04:17",
+ "data_rows_in_newest_session": 52,
+ "states_after_250ms_per_pin_debounce": [
+  {
+   "from": "2001-01-01 12:00:39.999",
+   "from_row_stamp": "12:00:39.999",
+   "board_ms": 1000039687,
+   "code": 2,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D25"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:01:10.000",
+   "from_row_stamp": "12:01:10.000",
+   "board_ms": 1000069454,
+   "code": 2,
+   "running": false,
+   "safety_closed": true,
+   "up": true,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D19",
+    "D25"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:01:10.920",
+   "from_row_stamp": "12:01:10.920",
+   "board_ms": 1000070366,
+   "code": 2,
+   "running": true,
+   "safety_closed": true,
+   "up": true,
+   "dn": false,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D19",
+    "D25"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:01:14.471",
+   "from_row_stamp": "12:01:14.471",
+   "board_ms": 1000074335,
+   "code": 3,
+   "running": true,
+   "safety_closed": true,
+   "up": true,
+   "dn": false,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D19",
+    "D24",
+    "D25"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:01:17.220",
+   "from_row_stamp": "12:01:17.220",
+   "board_ms": 1000076619,
+   "code": 4,
+   "running": true,
+   "safety_closed": true,
+   "up": true,
+   "dn": false,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D19",
+    "D26"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:01:19.222",
+   "from_row_stamp": "12:01:19.222",
+   "board_ms": 1000078604,
+   "code": 5,
+   "running": true,
+   "safety_closed": true,
+   "up": true,
+   "dn": false,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D19",
+    "D24",
+    "D26"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:01:20.922",
+   "from_row_stamp": "12:01:20.922",
+   "board_ms": 1000080292,
+   "code": 6,
+   "running": true,
+   "safety_closed": true,
+   "up": true,
+   "dn": false,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D19",
+    "D25",
+    "D26"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:01:22.424",
+   "from_row_stamp": "12:01:22.424",
+   "board_ms": 1000081781,
+   "code": 7,
+   "running": true,
+   "safety_closed": true,
+   "up": true,
+   "dn": false,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D19",
+    "D24",
+    "D25",
+    "D26"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:01:23.824",
+   "from_row_stamp": "12:01:23.824",
+   "board_ms": 1000083174,
+   "code": 8,
+   "running": true,
+   "safety_closed": true,
+   "up": true,
+   "dn": false,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D19",
+    "D27"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:01:25.128",
+   "from_row_stamp": "12:01:25.128",
+   "board_ms": 1000084464,
+   "code": 9,
+   "running": true,
+   "safety_closed": true,
+   "up": true,
+   "dn": false,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D19",
+    "D24",
+    "D27"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:01:26.428",
+   "from_row_stamp": "12:01:26.428",
+   "board_ms": 1000085755,
+   "code": 10,
+   "running": true,
+   "safety_closed": true,
+   "up": true,
+   "dn": false,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D19",
+    "D25",
+    "D27"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:01:27.730",
+   "from_row_stamp": "12:01:27.730",
+   "board_ms": 1000087045,
+   "code": 11,
+   "running": true,
+   "safety_closed": true,
+   "up": true,
+   "dn": false,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D19",
+    "D24",
+    "D25",
+    "D27"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:01:29.030",
+   "from_row_stamp": "12:01:29.030",
+   "board_ms": 1000088377,
+   "code": 12,
+   "running": true,
+   "safety_closed": true,
+   "up": true,
+   "dn": true,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D19",
+    "D20",
+    "D26",
+    "D27"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:01:29.031",
+   "from_row_stamp": "12:01:29.031",
+   "board_ms": 1000088535,
+   "code": 12,
+   "running": true,
+   "safety_closed": true,
+   "up": false,
+   "dn": true,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D20",
+    "D26",
+    "D27"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:01:31.682",
+   "from_row_stamp": "12:01:31.682",
+   "board_ms": 1000090966,
+   "code": 12,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": true,
+   "closed_pins": [
+    "D17",
+    "D20",
+    "D26",
+    "D27"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:01:38.082",
+   "from_row_stamp": "12:01:38.082",
+   "board_ms": 1000097316,
+   "code": 12,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D26",
+    "D27"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:02:45.762",
+   "from_row_stamp": "12:02:45.762",
+   "board_ms": 1000164469,
+   "code": 12,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": true,
+   "closed_pins": [
+    "D17",
+    "D20",
+    "D26",
+    "D27"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:02:46.682",
+   "from_row_stamp": "12:02:46.682",
+   "board_ms": 1000165381,
+   "code": 12,
+   "running": true,
+   "safety_closed": true,
+   "up": false,
+   "dn": true,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D20",
+    "D26",
+    "D27"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:02:50.682",
+   "from_row_stamp": "12:02:50.682",
+   "board_ms": 1000169354,
+   "code": 11,
+   "running": true,
+   "safety_closed": true,
+   "up": false,
+   "dn": true,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D20",
+    "D24",
+    "D25",
+    "D27"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:02:52.986",
+   "from_row_stamp": "12:02:52.986",
+   "board_ms": 1000171636,
+   "code": 10,
+   "running": true,
+   "safety_closed": true,
+   "up": false,
+   "dn": true,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D20",
+    "D25",
+    "D27"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:02:54.986",
+   "from_row_stamp": "12:02:54.986",
+   "board_ms": 1000173623,
+   "code": 9,
+   "running": true,
+   "safety_closed": true,
+   "up": false,
+   "dn": true,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D20",
+    "D24",
+    "D27"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:02:56.688",
+   "from_row_stamp": "12:02:56.688",
+   "board_ms": 1000175309,
+   "code": 8,
+   "running": true,
+   "safety_closed": true,
+   "up": false,
+   "dn": true,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D20",
+    "D27"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:02:58.189",
+   "from_row_stamp": "12:02:58.189",
+   "board_ms": 1000176804,
+   "code": 7,
+   "running": true,
+   "safety_closed": true,
+   "up": false,
+   "dn": true,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D20",
+    "D24",
+    "D25",
+    "D26"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:02:59.594",
+   "from_row_stamp": "12:02:59.594",
+   "board_ms": 1000178193,
+   "code": 6,
+   "running": true,
+   "safety_closed": true,
+   "up": false,
+   "dn": true,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D20",
+    "D25",
+    "D26"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:03:00.894",
+   "from_row_stamp": "12:03:00.894",
+   "board_ms": 1000179485,
+   "code": 5,
+   "running": true,
+   "safety_closed": true,
+   "up": false,
+   "dn": true,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D20",
+    "D24",
+    "D26"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:03:02.196",
+   "from_row_stamp": "12:03:02.196",
+   "board_ms": 1000180774,
+   "code": 4,
+   "running": true,
+   "safety_closed": true,
+   "up": false,
+   "dn": true,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D20",
+    "D26"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:03:03.496",
+   "from_row_stamp": "12:03:03.496",
+   "board_ms": 1000182068,
+   "code": 3,
+   "running": true,
+   "safety_closed": true,
+   "up": false,
+   "dn": true,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D20",
+    "D24",
+    "D25"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:03:04.800",
+   "from_row_stamp": "12:03:04.800",
+   "board_ms": 1000183358,
+   "code": 2,
+   "running": true,
+   "safety_closed": true,
+   "up": false,
+   "dn": true,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D20",
+    "D25"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:03:06.100",
+   "from_row_stamp": "12:03:06.100",
+   "board_ms": 1000184690,
+   "code": 1,
+   "running": true,
+   "safety_closed": true,
+   "up": true,
+   "dn": true,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D19",
+    "D20",
+    "D24"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:03:06.101",
+   "from_row_stamp": "12:03:06.101",
+   "board_ms": 1000184848,
+   "code": 1,
+   "running": true,
+   "safety_closed": true,
+   "up": true,
+   "dn": false,
+   "closed_pins": [
+    "D16",
+    "D17",
+    "D19",
+    "D24"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:03:08.752",
+   "from_row_stamp": "12:03:08.752",
+   "board_ms": 1000187279,
+   "code": 1,
+   "running": false,
+   "safety_closed": true,
+   "up": true,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D19",
+    "D24"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:03:11.852",
+   "from_row_stamp": "12:03:11.852",
+   "board_ms": 1000190355,
+   "code": 1,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D24"
+   ]
+  }
+ ],
+ "unheard_stretches": [],
+ "status_at_read_time": {
+  "session_started": "2001-01-01 12:00:00",
+  "hearing": true,
+  "live": true,
+  "code": 1,
+  "running": false,
+  "direction": null,
+  "since": "2001-01-01 12:03:08",
+  "since_at_least": false,
+  "safety_closed": true,
+  "last_heard": "2001-01-01 12:04:15",
+  "as_of": "2001-01-01 12:04:17",
+  "problems": [],
+  "stops": [
+   {
+    "code": 12,
+    "at": "2001-01-01 12:01:31",
+    "by": false
+   },
+   {
+    "code": 1,
+    "at": "2001-01-01 12:03:08",
+    "by": false
+   }
+  ],
+  "unheard_behind_what_is_shown": []
+ },
+ "status_at_earlier_read_times": [
+  {
+   "read_as_of": "2001-01-01 12:01:30",
+   "why": "arriving at code 12: RUNNING still closed, the contacts already say DN, the codes passed say up",
+   "lines_in_file": 28,
+   "status": {
+    "session_started": "2001-01-01 12:00:00",
+    "hearing": true,
+    "live": true,
+    "code": 12,
+    "running": true,
+    "direction": "up",
+    "since": "2001-01-01 12:01:10",
+    "since_at_least": false,
+    "safety_closed": true,
+    "last_heard": "2001-01-01 12:01:29",
+    "as_of": "2001-01-01 12:01:30",
+    "problems": [],
+    "stops": [],
+    "unheard_behind_what_is_shown": [],
+    "trip_from_code": 2
+   }
+  }
+ ]
+}

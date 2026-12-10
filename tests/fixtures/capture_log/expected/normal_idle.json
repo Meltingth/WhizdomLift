@@ -1,0 +1,40 @@
+{
+ "fixture": "normal_idle.log",
+ "sha256": "6969e27cc268b04ffe302ae31887e3fc219c48ac89b41b8c499f2b9a49401966",
+ "read_as_of": "2001-01-01 12:05:50",
+ "data_rows_in_newest_session": 6,
+ "states_after_250ms_per_pin_debounce": [
+  {
+   "from": "2001-01-01 12:00:45.972",
+   "from_row_stamp": "12:00:45.972",
+   "board_ms": 1000045613,
+   "code": 2,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D25"
+   ]
+  }
+ ],
+ "unheard_stretches": [],
+ "status_at_read_time": {
+  "session_started": "2001-01-01 12:00:00",
+  "hearing": true,
+  "live": true,
+  "code": 2,
+  "running": false,
+  "direction": null,
+  "since": "2001-01-01 12:00:45",
+  "since_at_least": true,
+  "safety_closed": true,
+  "last_heard": "2001-01-01 12:05:48",
+  "as_of": "2001-01-01 12:05:50",
+  "problems": [],
+  "stops": [],
+  "unheard_behind_what_is_shown": []
+ },
+ "status_at_earlier_read_times": []
+}

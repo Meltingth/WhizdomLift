@@ -1,0 +1,101 @@
+{
+ "fixture": "corrupt_frame.log",
+ "sha256": "2cdd7887e79b11d5fd9858bf87e0353b02b3f0fc335df6d279399409f79e8c1e",
+ "read_as_of": "2001-01-01 12:04:32",
+ "data_rows_in_newest_session": 3,
+ "states_after_250ms_per_pin_debounce": [
+  {
+   "from": "2001-01-01 12:00:09.999",
+   "from_row_stamp": "12:00:09.999",
+   "board_ms": 1400009921,
+   "code": 6,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D25",
+    "D26"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:03:31.155",
+   "from_row_stamp": "12:03:31.155",
+   "board_ms": 1400209507,
+   "code": 6,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D25",
+    "D26"
+   ]
+  }
+ ],
+ "unheard_stretches": [
+  {
+   "from": "2001-01-01 12:02:10",
+   "to": "2001-01-01 12:02:36",
+   "why": "link lost"
+  },
+  {
+   "from": "2001-01-01 12:04:06",
+   "to": null,
+   "why": "capture stopped"
+  }
+ ],
+ "status_at_read_time": {
+  "session_started": "2001-01-01 12:00:00",
+  "hearing": false,
+  "live": false,
+  "code": 6,
+  "running": false,
+  "direction": null,
+  "since": "2001-01-01 12:03:31",
+  "since_at_least": true,
+  "safety_closed": true,
+  "last_heard": "2001-01-01 12:04:06",
+  "as_of": "2001-01-01 12:04:06",
+  "problems": [
+   "board not heard for 26s (capture stopped)"
+  ],
+  "stops": [],
+  "unheard_behind_what_is_shown": [
+   {
+    "from": "2001-01-01 12:02:10",
+    "to": "2001-01-01 12:02:36",
+    "secs": 25,
+    "why": "link lost",
+    "from_at_least": false
+   }
+  ]
+ },
+ "status_at_earlier_read_times": [
+  {
+   "read_as_of": "2001-01-01 12:02:32",
+   "why": "the port is shut after the garbled count",
+   "lines_in_file": 12,
+   "status": {
+    "session_started": "2001-01-01 12:00:00",
+    "hearing": false,
+    "live": false,
+    "code": 6,
+    "running": false,
+    "direction": null,
+    "since": "2001-01-01 12:00:09",
+    "since_at_least": true,
+    "safety_closed": true,
+    "last_heard": "2001-01-01 12:02:10",
+    "as_of": "2001-01-01 12:02:10",
+    "problems": [
+     "board not heard for 21s (link lost)"
+    ],
+    "stops": [],
+    "unheard_behind_what_is_shown": []
+   }
+  }
+ ]
+}

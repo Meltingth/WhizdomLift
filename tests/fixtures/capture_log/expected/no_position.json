@@ -1,0 +1,117 @@
+{
+ "fixture": "no_position.log",
+ "sha256": "2c2869e67f59ed1f4afbe3b8ebbce015fe7afdeededbbf30693234d546476375",
+ "read_as_of": "2001-01-01 12:07:46",
+ "data_rows_in_newest_session": 12,
+ "states_after_250ms_per_pin_debounce": [
+  {
+   "from": "2001-01-01 12:00:29.999",
+   "from_row_stamp": "12:00:29.999",
+   "board_ms": 1100029765,
+   "code": 12,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D26",
+    "D27"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:02:00.000",
+   "from_row_stamp": "12:02:00.000",
+   "board_ms": 1100119066,
+   "code": 0,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:03:40.100",
+   "from_row_stamp": "12:03:40.100",
+   "board_ms": 1100218383,
+   "code": 0,
+   "running": false,
+   "safety_closed": false,
+   "up": false,
+   "dn": false,
+   "closed_pins": []
+  },
+  {
+   "from": "2001-01-01 12:03:40.783",
+   "from_row_stamp": "12:03:40.783",
+   "board_ms": 1100219060,
+   "code": 0,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:05:30.000",
+   "from_row_stamp": "12:05:30.000",
+   "board_ms": 1100327427,
+   "code": 12,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D26",
+    "D27"
+   ]
+  }
+ ],
+ "unheard_stretches": [],
+ "status_at_read_time": {
+  "session_started": "2001-01-01 12:00:00",
+  "hearing": true,
+  "live": true,
+  "code": 12,
+  "running": false,
+  "direction": null,
+  "since": "2001-01-01 12:05:30",
+  "since_at_least": true,
+  "safety_closed": true,
+  "last_heard": "2001-01-01 12:07:44",
+  "as_of": "2001-01-01 12:07:46",
+  "problems": [],
+  "stops": [],
+  "unheard_behind_what_is_shown": []
+ },
+ "status_at_earlier_read_times": [
+  {
+   "read_as_of": "2001-01-01 12:04:00",
+   "why": "code 0 for two minutes, the board heard throughout",
+   "lines_in_file": 19,
+   "status": {
+    "session_started": "2001-01-01 12:00:00",
+    "hearing": true,
+    "live": true,
+    "code": 0,
+    "running": false,
+    "direction": null,
+    "since": "2001-01-01 12:02:00",
+    "since_at_least": false,
+    "safety_closed": true,
+    "last_heard": "2001-01-01 12:03:42",
+    "as_of": "2001-01-01 12:04:00",
+    "problems": [
+     "position code 0 is one no landing has"
+    ],
+    "stops": [],
+    "unheard_behind_what_is_shown": []
+   }
+  }
+ ]
+}

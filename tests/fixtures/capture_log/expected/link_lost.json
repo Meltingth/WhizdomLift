@@ -1,0 +1,144 @@
+{
+ "fixture": "link_lost.log",
+ "sha256": "234411e8a6a1338efc60c90c67eeb3a0057c842fa2a1fef2fb4a3a955646f39f",
+ "read_as_of": "2001-01-01 12:08:44",
+ "data_rows_in_newest_session": 7,
+ "states_after_250ms_per_pin_debounce": [
+  {
+   "from": "2001-01-01 12:00:33.000",
+   "from_row_stamp": "12:00:33.000",
+   "board_ms": 1200032742,
+   "code": 2,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D25"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:04:40.944",
+   "from_row_stamp": "12:04:40.944",
+   "board_ms": 1200278752,
+   "code": 5,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D24",
+    "D26"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:06:41.887",
+   "from_row_stamp": "12:06:41.887",
+   "board_ms": 1200398752,
+   "code": 5,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D24",
+    "D26"
+   ]
+  }
+ ],
+ "unheard_stretches": [
+  {
+   "from": "2001-01-01 12:01:37",
+   "to": "2001-01-01 12:04:08",
+   "why": "link lost, searching for its port"
+  },
+  {
+   "from": "2001-01-01 12:05:41",
+   "to": "2001-01-01 12:06:40",
+   "why": "link lost"
+  }
+ ],
+ "status_at_read_time": {
+  "session_started": "2001-01-01 12:00:00",
+  "hearing": true,
+  "live": true,
+  "code": 5,
+  "running": false,
+  "direction": null,
+  "since": "2001-01-01 12:06:41",
+  "since_at_least": true,
+  "safety_closed": true,
+  "last_heard": "2001-01-01 12:08:42",
+  "as_of": "2001-01-01 12:08:44",
+  "problems": [],
+  "stops": [],
+  "unheard_behind_what_is_shown": [
+   {
+    "from": "2001-01-01 12:05:41",
+    "to": "2001-01-01 12:06:40",
+    "secs": 59,
+    "why": "link lost",
+    "from_at_least": false
+   }
+  ]
+ },
+ "status_at_earlier_read_times": [
+  {
+   "read_as_of": "2001-01-01 12:02:30",
+   "why": "during the first loss, while the logger searches",
+   "lines_in_file": 12,
+   "status": {
+    "session_started": "2001-01-01 12:00:00",
+    "hearing": false,
+    "live": false,
+    "code": 2,
+    "running": false,
+    "direction": null,
+    "since": "2001-01-01 12:00:33",
+    "since_at_least": true,
+    "safety_closed": true,
+    "last_heard": "2001-01-01 12:01:37",
+    "as_of": "2001-01-01 12:01:37",
+    "problems": [
+     "board not heard for 53s (link lost, searching for its port)"
+    ],
+    "stops": [],
+    "unheard_behind_what_is_shown": []
+   }
+  },
+  {
+   "read_as_of": "2001-01-01 12:06:16",
+   "why": "during the second loss: the port cannot be opened",
+   "lines_in_file": 28,
+   "status": {
+    "session_started": "2001-01-01 12:00:00",
+    "hearing": false,
+    "live": false,
+    "code": 5,
+    "running": false,
+    "direction": null,
+    "since": "2001-01-01 12:04:40",
+    "since_at_least": true,
+    "safety_closed": true,
+    "last_heard": "2001-01-01 12:05:41",
+    "as_of": "2001-01-01 12:05:41",
+    "problems": [
+     "board not heard for 35s (link lost)"
+    ],
+    "stops": [],
+    "unheard_behind_what_is_shown": [
+     {
+      "from": "2001-01-01 12:01:37",
+      "to": "2001-01-01 12:04:08",
+      "secs": 151,
+      "why": "link lost, searching for its port",
+      "from_at_least": false
+     }
+    ]
+   }
+  }
+ ]
+}

@@ -1,0 +1,120 @@
+{
+ "fixture": "identity_change.log",
+ "sha256": "50d5650fdebe9388cd6c9f62b398b36d710285b734e78a01d705412c880c4126",
+ "read_as_of": "2001-01-01 12:05:55",
+ "data_rows_in_newest_session": 7,
+ "states_after_250ms_per_pin_debounce": [
+  {
+   "from": "2001-01-01 12:00:49.999",
+   "from_row_stamp": "12:00:49.999",
+   "board_ms": 1800049609,
+   "code": 2,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D25"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:02:08.000",
+   "from_row_stamp": "12:02:08.000",
+   "board_ms": 700002976,
+   "code": 30,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D25",
+    "D26",
+    "D27",
+    "D28"
+   ]
+  },
+  {
+   "from": "2001-01-01 12:04:51.886",
+   "from_row_stamp": "12:04:51.886",
+   "board_ms": 1800289609,
+   "code": 2,
+   "running": false,
+   "safety_closed": true,
+   "up": false,
+   "dn": false,
+   "closed_pins": [
+    "D17",
+    "D25"
+   ]
+  }
+ ],
+ "unheard_stretches": [
+  {
+   "from": "2001-01-01 12:01:50",
+   "to": "2001-01-01 12:02:08",
+   "why": "board restarted"
+  },
+  {
+   "from": "2001-01-01 12:02:20",
+   "to": "2001-01-01 12:03:52",
+   "why": "wrong board on the port, searching for its port"
+  }
+ ],
+ "status_at_read_time": {
+  "session_started": "2001-01-01 12:00:00",
+  "hearing": true,
+  "live": true,
+  "code": 2,
+  "running": false,
+  "direction": null,
+  "since": "2001-01-01 12:04:51",
+  "since_at_least": true,
+  "safety_closed": true,
+  "last_heard": "2001-01-01 12:05:53",
+  "as_of": "2001-01-01 12:05:55",
+  "problems": [],
+  "stops": [],
+  "unheard_behind_what_is_shown": [
+   {
+    "from": "2001-01-01 12:02:20",
+    "to": "2001-01-01 12:03:52",
+    "secs": 92,
+    "why": "wrong board on the port, searching for its port",
+    "from_at_least": false
+   }
+  ]
+ },
+ "status_at_earlier_read_times": [
+  {
+   "read_as_of": "2001-01-01 12:02:16",
+   "why": "board 8's rows are in the log, its identity not yet",
+   "lines_in_file": 14,
+   "status": {
+    "session_started": "2001-01-01 12:00:00",
+    "hearing": true,
+    "live": true,
+    "code": 30,
+    "running": false,
+    "direction": null,
+    "since": "2001-01-01 12:02:08",
+    "since_at_least": true,
+    "safety_closed": true,
+    "last_heard": "2001-01-01 12:02:12",
+    "as_of": "2001-01-01 12:02:16",
+    "problems": [],
+    "stops": [],
+    "unheard_behind_what_is_shown": [
+     {
+      "from": "2001-01-01 12:01:50",
+      "to": "2001-01-01 12:02:08",
+      "secs": 18,
+      "why": "board restarted",
+      "from_at_least": false
+     }
+    ]
+   }
+  }
+ ]
+}
