@@ -79,13 +79,80 @@ POSITION_BITS = {24: 0, 25: 1, 26: 2, 27: 3, 28: 4, 29: 5}   # VS2..VS7
 POSITION_BITS_B = {25: 0, 26: 1, 27: 2, 28: 3, 29: 4}        # = true code >> 1
 
 # Code <-> floor-label calibration, from operator-timed stops on lift A.
-# Constant +2 from label 20 upward; the ladder below floor 9 is not yet
-# fully pinned (needs one observed stop at each of 2..8).
+# Constant +2 from label 20 upward. (The ladder below floor 9 was pinned
+# later, from stop statistics rather than timed stops - floor_label() below.)
 #   B1->1  1->2  9->12  20->22  26->28  32->34  33->35  36->38  37->39  44->46
 # The offset shrinking +3 -> +2 between 9 and 20 confirms label 19 has no
 # physical landing. Labels 7 and 19 are skipped per the operator.
 CODE_TO_LABEL = {1: "B1", 2: "1", 12: "9", 22: "20", 28: "26", 34: "32",
                  35: "33", 38: "36", 39: "37", 46: "44"}
+
+# The full table, closed on 12 Sep 2026 from ~7,000 stops of Lifts 2 and 3
+# (CLAUDE.md 3.4): codes 4, 9 and 11 are passed through and never stopped at,
+# which also accounts for the skipped floors 7 and 19.
+#   1->B1 2->1 3->2 5->3 6->4 7->5 8->6 10->8 12->9 13->10 ... 21->18
+#   22->20 23->21 ... 46->44
+# It reproduces every calibration point above.
+#
+# Lift 5 (the service lift) reaches code 47, one level more than the
+# passenger lifts. Below code 12 it has the passenger levels: it never stops at
+# codes 4 and 11 either, but it does land at code 9 - the floor-7 level the
+# passenger lifts pass through (2,003 stops with SAFETY closed against 0 at 4
+# and 11, Sep-Dec 2026). Its top, code 47, is floor 44: the blind test of
+# 12 Sep parked there when sent to 44. So its extra level is at some code from
+# 12 to 46, not yet located (CLAUDE.md 3.4 - the leading guess is floor 19, the
+# one floor with no passenger code at all, which would make it code 22). Until
+# then a code from 12 to 46 names every floor it can be: "~32/33", "~18/19/20"
+# at 22, "~43" at 46.
+SERVICE_LIFTS = {5}
+TOP_CODE = {"passenger": 46, "service": 47}
+
+
+def _passenger_floor(code):
+    if code == 1:
+        return "B1"
+    if code in (2, 3):
+        return str(code - 1)
+    if 5 <= code <= 8:
+        return str(code - 2)
+    if code == 10:
+        return "8"
+    if 12 <= code <= 21:
+        return str(code - 3)
+    if 22 <= code <= 46:
+        return str(code - 2)
+    return None                       # 0, 4, 9, 11, 47-63: no landing
+
+
+def _service_floor(code):
+    if code == 9:
+        return "7"
+    if code <= 11:
+        return _passenger_floor(code)     # None for 0, 4 and 11
+    if code == TOP_CODE["service"]:
+        return "44"
+    if code > TOP_CODE["service"]:
+        return None
+    # The extra level sits at some code e from 12 to 46: below e the code is
+    # the passenger one, above it one less, and at e it is the extra level.
+    names = [_passenger_floor(code - 1) if code > 12 else None,
+             "19" if code == 22 else None,
+             _passenger_floor(code) if code < 46 else None]
+    return "~" + "/".join(n for n in names if n)
+
+
+def floor_label(code, lift=None):
+    """The landing a position code stands for, or None if no landing has it.
+
+    None covers codes no landing has at all (0, 48-63, and 47 outside the
+    service lift) and the pass-through codes (4, 9 and 11; on Lift 5 only 4
+    and 11) - a car sitting at one of those for long is not at a floor.
+    """
+    try:
+        service = int(lift_id(str(lift))) in SERVICE_LIFTS if lift is not None else False
+    except ValueError:
+        service = False
+    return _service_floor(code) if service else _passenger_floor(code)
 
 # Resolved by correlating each line against what the car was doing, over 9
 # journeys covering 115s of upward travel, 135s of downward and 994s stopped:
