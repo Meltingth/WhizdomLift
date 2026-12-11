@@ -222,9 +222,12 @@ Capture ทำงานแบบ **รับอย่างเดียว**: lo
   latency 3–8 ms · ทาง Wi-Fi ของ Gateway ไม่มีใครตอบที่ address นั้น
 - **วัดจาก Gateway:** พอร์ต `22` ของ Server ทาง LAN ยัง **timeout** — ฝั่ง Server ยังรับ SSH เฉพาะจาก address tailnet ของ Gateway
   (ทั้ง firewall, `AllowUsers` และ `from=` ของ key ตามที่บันทึกใน `docs/ops/`) ⇒ ฝั่ง Server ต้องเปิดรับ address LAN ของ Gateway ก่อน
-- **ข้อควรระวังที่วัดได้:** Gateway มีสองขาอยู่ใน subnet เดียวกัน (Wi-Fi ของอาคาร กับ Ethernet ที่ต่อไป Server) Windows เลือกขา
-  Ethernet เพราะ metric ต่ำกว่า (291 กับ 306) — ถ้าขา Ethernet หลุด traffic ไป address ของ Server จะออกทาง Wi-Fi ของอาคาร
-  ซึ่งอุปกรณ์อื่นอาจถือ address เดียวกันอยู่ได้ (DHCP ของอาคาร) และในเส้น Ethernet เองก็มีอุปกรณ์อื่นอยู่ด้วย ไม่ใช่สายเฉพาะสองเครื่อง
+- **Server ยืนยันตัวตนของขา LAN:** MAC ที่ Gateway เห็นตรงกับ adapter Ethernet ของ Server (ยืนยันด้วย host key ได้เมื่อ SSH ทาง LAN เปิด)
+- **ข้อควรระวังที่วัดได้:** Gateway มีสองขาอยู่ใน subnet เดียวกัน (Wi-Fi ของอาคาร กับ Ethernet ที่ต่อไป Server) และ**สองขานี้เป็นคนละเครือข่าย
+  ที่ใช้เลข subnet ซ้ำกันจริง** — บนสาย Ethernet มีอุปกรณ์อื่นใช้ address เดียวกับขา Wi-Fi ของ Gateway (Server รายงาน) ไม่ใช่สายเฉพาะสองเครื่อง
+  · Windows เลือกขา Ethernet สำหรับทั้ง subnet เพราะ metric ต่ำกว่า (291 กับ 306) ⇒ ถ้าขา Ethernet หลุด traffic ไป address ของ Server จะออกทาง
+  Wi-Fi ของอาคาร ซึ่ง DHCP อาจแจก address นั้นให้เครื่องอื่น และในทางกลับกัน การต่อออกจาก Gateway ไปหาเครื่องในเครือข่ายอาคารโดยตรงวิ่งไปสาย Ethernet
+  (สภาพนี้มีมาก่อนวันนี้; internet ไม่กระทบเพราะ default route ไปทาง Wi-Fi)
 - **ยังไม่ได้ทดสอบ:** คุณภาพเส้นทาง LAN ในระยะยาว และพอร์ตอื่นนอกจาก ping/22
 
 ข้อเสนอ:
@@ -234,8 +237,9 @@ Capture ทำงานแบบ **รับอย่างเดียว**: lo
 - ต้องเพิ่ม: (1) firewall rule ฝั่ง Server ที่รับ `tcp:8883` เฉพาะจาก address LAN ของ Gateway บนขา LAN นั้น
   (2) certificate ของ broker ที่ SAN ตรงกับ address/ชื่อที่ Gateway ใช้ต่อ และ Gateway **ต้องตรวจ certificate ทุกครั้ง** —
   การกรองด้วย IP บน LAN ที่มีอุปกรณ์อื่นร่วมอยู่ ยืนยันตัวตนอะไรไม่ได้ (IP ปลอมได้) ต่างจาก tailnet ที่ตัวตนผูกกับ key
-  (3) ควรปักเส้นทางไป Server ไว้ที่ขา Ethernet (host route) หรือย้ายเส้น Ethernet ไป subnet ที่ไม่ซ้ำกับ Wi-Fi ของอาคาร
-  — ทั้งสองอย่างต้องใช้สิทธิ์ admin เจ้าของตัดสิน
+  (3) ย้ายสาย Gateway–Server ไป subnet ที่ไม่ซ้ำกับ Wi-Fi ของอาคาร (ทางแก้ที่ปิดทั้งสองปัญหาข้างบน) หรืออย่างน้อยปักเส้นทางไป Server
+  ไว้ที่ขา Ethernet (host route) — ต้องใช้สิทธิ์ admin เจ้าของตัดสิน
+  (4) ตรวจ network profile และ firewall ของ Gateway บนขา Ethernet ก่อนใช้งาน เพราะ service ที่ฟังทุก interface จะเห็นได้จากอุปกรณ์อื่นบนสายนั้นด้วย
 - TLS ยังต้องใช้แม้อยู่ใน LAN (Contract: TLS 1.2+, ไม่มี 1883 บน LAN)
 - **เวลา:** นาฬิกา Gateway ไม่ได้ sync ต่อเนื่อง (ตั้งวันละครั้ง เลื่อนราว 5 วิ/วัน)
   ⇒ ก่อนวัด latency ข้ามเครื่อง (U08) หรืออ้าง `clockQuality = SYNCED` ต้องตั้ง time sync ต่อเนื่องทั้งสองเครื่อง (ต้องใช้สิทธิ์ admin — เจ้าของตัดสิน)
