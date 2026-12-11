@@ -142,7 +142,7 @@ foreach ($line in $BlockBody) { ok ($once.Contains($line + "`r`n")) "block carri
 # --- LAN peer (owner approved SSH over the LAN, 11 Dec) --------------------
 # 192.0.2.10 = the peer, 192.0.2.20 = this machine on that link, 198.51.100.7 = someone else (documentation values)
 $P = '192.0.2.10'; $L = '192.0.2.20'; $X = '198.51.100.7'
-$TR = '100.64.0.0/10'     # not $TR: PowerShell names are case-insensitive and $r holds a key result by now
+$TR = '100.64.0.0/10'     # not $R: PowerShell names are case-insensitive and $r holds a key result by now
 ok ((Split-AddressList '192.0.2.10, 192.0.2.11').Count -eq 2) 'address list split on comma + space'
 ok ((Split-AddressList '192.0.2.10 192.0.2.11').Count -eq 2) 'address list split on space'
 ok ((Split-AddressList '').Count -eq 0) 'empty list'
@@ -154,34 +154,95 @@ foreach ($many in @('192.0.2.0/24', '192.0.2.10/31', "$P-192.0.2.11", 'Any', 'Lo
                     '192.0.2.256', '192.0.2', '0.0.0.0/0', '192.0.2.11-192.0.2.10')) {
     ok ($null -eq (Get-SingleHostIPv4 $many)) "not a single host: '$many'"
 }
+foreach ($c in @('192.0.2.10', '0.0.0.0', '255.255.255.255', '10.0.0.1')) { ok (Test-CanonicalIPv4 $c) "canonical: $c" }
+foreach ($c in @('192.0.002.10', '192.0.2.010', '010.0.2.10', '192.0.2', ' 192.0.2.10', '192.0.2.10/32', '192.0.2.256', 'Any', '')) {
+    ok (-not (Test-CanonicalIPv4 $c)) "not canonical: '$c'"
+}
 ok (@(Get-LanPeerProblems @($P) $TR).Count -eq 0) 'a plain LAN address is a fine peer'
 ok (@(Get-LanPeerProblems @($P, $X) $TR).Count -eq 0) 'two plain peers'
 foreach ($badPeer in @('100.64.0.5', '0.0.0.0', '255.255.255.255', '127.0.0.1', '224.0.0.1', '240.0.0.1', '192.0.2.0/24',
-                       "$P/32", 'Any', '', 'garbage', "$P-$P")) {
+                       "$P/32", 'Any', '', 'garbage', "$P-$P", '192.0.2.010', '192.000.2.10')) {
     ok (@(Get-LanPeerProblems @($badPeer) $TR).Count -eq 1) "refused as -LanPeer: '$badPeer'" ((Get-LanPeerProblems @($badPeer) $TR) -join '|')
 }
 
-# rule verdicts: only the managed rule, by name, from single hosts to single hosts
+# which interface Windows reaches the peer through (two networks reuse one subnet here)
+$E = 'Ethernet 4'; $W = 'Wi-Fi 2'
+function Rt([string] $prefix, [string] $alias, [long] $metric) { [pscustomobject] @{ DestinationPrefix = $prefix; InterfaceAlias = $alias; Metric = $metric } }
+$routes = @((Rt '0.0.0.0/0' $W 75), (Rt '0.0.0.0/0' $E 291), (Rt '192.0.2.0/24' $E 291), (Rt '192.0.2.0/24' $W 306),
+            (Rt '192.0.2.20/32' $E 291), (Rt '100.64.0.0/10' 'Tailscale' 5), (Rt '::/0' $W 1))
+ok ((Select-RouteInterface $P $routes) -eq $E) 'same /24 on both legs: the lower metric (Ethernet) wins'
+ok ((Select-RouteInterface '203.0.113.9' $routes) -eq $W) 'internet goes by the default route with the lowest metric'
+ok ((Select-RouteInterface '100.64.0.5' $routes) -eq 'Tailscale') 'tailnet address goes to Tailscale'
+$r2 = @((Rt '192.0.2.0/24' $E 320), (Rt '192.0.2.0/24' $W 306))
+ok ((Select-RouteInterface $P $r2) -eq $W) 'if the Wi-Fi metric is lower, the Wi-Fi leg wins (and the preflight refuses -LanLocal on Ethernet)'
+$r3 = @((Rt '192.0.2.0/24' $E 300), (Rt '192.0.2.0/24' $W 300))
+ok ($null -eq (Select-RouteInterface $P $r3)) 'two interfaces tie -> no answer'
+$r4 = @((Rt '192.0.2.0/24' $E 300), (Rt '192.0.2.0/24' $E 300))
+ok ((Select-RouteInterface $P $r4) -eq $E) 'duplicate routes on one interface are not a tie'
+$r5 = $routes + @((Rt '192.0.2.0/24' 'Tailscale' 5))
+ok ((Select-RouteInterface $P $r5) -eq 'Tailscale') 'a subnet route accepted from the tailnet would win (the preflight then refuses)'
+$r6 = $routes + @((Rt '192.0.2.10/32' $W 306))
+ok ((Select-RouteInterface $P $r6) -eq $W) 'a host route beats the /24'
+ok ($null -eq (Select-RouteInterface $P @())) 'no routes -> no answer'
+ok ($null -eq (Select-RouteInterface $P @((Rt '198.51.100.0/24' $E 1)))) 'no covering route -> no answer'
+
+# the record kept in the managed rule's description
+$rec = Format-LanRecord @($P) @($L) @($E)
+ok ($rec -eq '[peer=192.0.2.10;local=192.0.2.20;interface=Ethernet 4]') 'record format' $rec
+$back = Read-LanRecord ("Managed by scripts/setup_ssh_tailscale.ps1 (-LanPeer/-LanLocal) $rec Remove with: ...")
+ok ($back -and @($back.Peers).Count -eq 1 -and $back.Peers[0] -eq $P -and $back.Locals[0] -eq $L -and $back.Aliases[0] -eq $E) 'record read back from inside the description'
+$back2 = Read-LanRecord (Format-LanRecord @($P, $X) @($L) @($E))
+ok (@($back2.Peers).Count -eq 2) 'record with two peers'
+ok ($null -eq (Read-LanRecord 'Managed by somebody else')) 'no record -> $null'
+ok ($null -eq (Read-LanRecord '')) 'empty description -> $null'
+ok (Test-SameSet @($P, $X) @($X, $P)) 'same set, other order'
+ok (Test-SameSet @('ethernet 4') @($E)) 'interface names compare case-insensitively'
+ok (-not (Test-SameSet @($P) @($P, $X))) 'subset is not the same set'
+ok (-not (Test-SameSet @() @())) 'empty sets are not "the same"'
+
+# rule verdicts: only the managed rule, by name, exactly as asked for or as recorded
+function Ifa([string] $ip, [string] $alias, [int] $len) { [pscustomobject] @{ IPAddress = $ip; InterfaceAlias = $alias; PrefixLength = $len } }
+$ifs = @((Ifa $L $E 24), (Ifa '192.0.2.30' $W 24), (Ifa '100.64.0.10' 'Tailscale' 32))
+function Ctx($peers, $locals, $aliases, $ruleAliases, [string] $desc, $addrs = $ifs) {
+    @{ Peers = @($peers); Locals = @($locals); Aliases = @($aliases); RuleAliases = @($ruleAliases); Description = $desc; IfAddrs = @($addrs) }
+}
+$setup = Ctx @($P) @($L) @($E) @($E) $rec          # the setup run: asked for now, and recorded
+$chk = Ctx @() @() @() @($E) $rec                # -Check without -LanPeer: the record decides
 $G = '{2B88BD6C-0000-0000-0000-000000000000}'
 ok ((Get-RuleVerdict 'OpenSSH-Server-In-TCP' @('100.64.0.0/255.192.0.0') @('Any') $TR 0) -eq 'tailnet-remote') 'stock rule narrowed to the tailnet'
 ok ((Get-RuleVerdict $G @('Any') @('100.64.0.10') $TR 0) -eq 'tailscale-local') 'Tailscale-In: only to the Tailscale address'
 ok ((Get-RuleVerdict $G @('Any') @('100.64.0.10') $TR 1) -eq 'open') 'Tailscale-In with a weak/forwarding interface is not trusted'
 ok ((Get-RuleVerdict 'OpenSSH-Server-In-TCP' @('Any') @('Any') $TR 0) -eq 'open') 'stock rule wide open'
-ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 0) -eq 'lan-peer') 'LAN rule from one host to one host (-Check without -LanPeer)'
-ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 0 @($P) @($L)) -eq 'lan-peer') 'LAN rule matching -LanPeer/-LanLocal'
-ok ((Get-RuleVerdict $LanRuleName @("$P/255.255.255.255") @("$L/255.255.255.255") $TR 0 @($P) @($L)) -eq 'lan-peer') 'LAN rule as the firewall may print it (/255.255.255.255)'
-ok ((Get-RuleVerdict $LanRuleName @($P, $X) @($L) $TR 0 @($P, $X) @($L)) -eq 'lan-peer') 'two listed peers'
-ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 1) -eq 'lan-peer') 'LAN rule stays accepted with a weak interface: the remote single host is what binds it'
-ok ((Get-RuleVerdict $LanRuleName @($X) @($L) $TR 0 @($P) @($L)) -eq 'open') 'LAN rule admitting someone not in -LanPeer'
-ok ((Get-RuleVerdict $LanRuleName @($P, $X) @($L) $TR 0 @($P) @($L)) -eq 'open') 'LAN rule with one extra peer not in -LanPeer'
-ok ((Get-RuleVerdict $LanRuleName @($P) @($X) $TR 0 @($P) @($L)) -eq 'open') 'LAN rule to a local address not in -LanLocal'
-ok ((Get-RuleVerdict $LanRuleName @('Any') @($L) $TR 0) -eq 'open') 'LAN rule from Any'
-ok ((Get-RuleVerdict $LanRuleName @('192.0.2.0/24') @($L) $TR 0) -eq 'open') 'LAN rule from a whole subnet'
-ok ((Get-RuleVerdict $LanRuleName @('LocalSubnet') @($L) $TR 0) -eq 'open') 'LAN rule from LocalSubnet'
-ok ((Get-RuleVerdict $LanRuleName @($P) @('Any') $TR 0) -eq 'open') 'LAN rule to any local address'
-ok ((Get-RuleVerdict $LanRuleName @() @($L) $TR 0) -eq 'open') 'LAN rule with no remote address'
-ok ((Get-RuleVerdict 'OpenSSH-Server-In-TCP' @($P) @($L) $TR 0) -eq 'open') 'single hosts in ANOTHER rule are not accepted (only the managed rule, by name)'
-ok ((Get-RuleVerdict $LanRuleName.ToLowerInvariant() @($P) @($L) $TR 0) -eq 'open') 'a look-alike name in other case is not the managed rule'
+ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 0 $setup) -eq 'lan-peer') 'LAN rule exactly as asked for'
+ok ((Get-LanRuleProblem @($P) @($L) $setup) -eq '') 'no problem reported for it'
+ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 0 $chk) -eq 'lan-peer') '-Check without -LanPeer: the record matches'
+ok ((Get-RuleVerdict $LanRuleName @("$P/255.255.255.255") @("$L/255.255.255.255") $TR 0 $setup) -eq 'lan-peer') 'as the firewall may print it (/255.255.255.255)'
+$two = Ctx @($P, '192.0.2.11') @($L) @($E) @($E) (Format-LanRecord @($P, '192.0.2.11') @($L) @($E))
+ok ((Get-RuleVerdict $LanRuleName @('192.0.2.11', $P) @($L) $TR 0 $two) -eq 'lan-peer') 'two peers, both asked for'
+ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 0 (Ctx @() @() @() @($E) '')) -eq 'open') 'hand-made rule with no record, checked without -LanPeer'
+ok ((Get-LanRuleProblem @($P) @($L) (Ctx @() @() @() @($E) '')) -match 'no record') '...and it says why'
+ok ((Get-RuleVerdict $LanRuleName @($P, '192.0.2.50') @($L) $TR 0 $chk) -eq 'open') 'widened by hand: one more host on the segment (review finding)'
+ok ((Get-RuleVerdict $LanRuleName @('203.0.113.50') @($L) $TR 0 $chk) -eq 'open') 'widened by hand: a public host'
+$forged = Ctx @() @() @() @($E) (Format-LanRecord @('203.0.113.50') @($L) @($E))
+ok ((Get-RuleVerdict $LanRuleName @('203.0.113.50') @($L) $TR 0 $forged) -eq 'open') 'record edited to match: a peer off the link is still refused'
+ok ((Get-RuleVerdict $LanRuleName @($P) @($L, '192.0.2.30') $TR 0 $chk) -eq 'open') 'widened by hand: the Wi-Fi address added as local'
+ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 0 (Ctx @() @() @() @('Any') $rec)) -eq 'open') 'interface binding removed (Any)'
+ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 0 (Ctx @() @() @() @() $rec)) -eq 'open') 'interface binding unreadable'
+ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 0 (Ctx @() @() @() @($E, $W) $rec)) -eq 'open') 'bound to the Wi-Fi as well'
+ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 0 (Ctx @() @() @() @($W) $rec)) -eq 'open') 'bound to the Wi-Fi instead'
+ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 0 (Ctx @($P) @($L) @($E) @($E) $rec @((Ifa '192.0.2.30' $W 24)))) -eq 'open') 'the local address is no longer on this machine'
+ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 0 (Ctx @($P) @($L) @($E) @($E) $rec @((Ifa $L $W 24)))) -eq 'open') 'the local address moved to another interface'
+ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 1 $setup) -eq 'open') 'a weak-host/forwarding interface: a LAN address is not trusted'
+ok ((Get-RuleVerdict $LanRuleName @($X) @($L) $TR 0 $setup) -eq 'open') 'admits someone not asked for'
+ok ((Get-RuleVerdict $LanRuleName @($P) @($X) $TR 0 $setup) -eq 'open') 'scoped to a local address not asked for'
+ok ((Get-RuleVerdict $LanRuleName @('Any') @($L) $TR 0 $setup) -eq 'open') 'from Any'
+ok ((Get-RuleVerdict $LanRuleName @('192.0.2.0/24') @($L) $TR 0 $setup) -eq 'open') 'from a whole subnet'
+ok ((Get-RuleVerdict $LanRuleName @('LocalSubnet') @($L) $TR 0 $setup) -eq 'open') 'from LocalSubnet'
+ok ((Get-RuleVerdict $LanRuleName @($P) @('Any') $TR 0 $setup) -eq 'open') 'to any local address'
+ok ((Get-RuleVerdict $LanRuleName @() @($L) $TR 0 $setup) -eq 'open') 'no remote address'
+ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 0 $null) -eq 'open') 'no LAN context at all'
+ok ((Get-RuleVerdict 'OpenSSH-Server-In-TCP' @($P) @($L) $TR 0 $setup) -eq 'open') 'the same scope in ANOTHER rule is not accepted (only the managed rule, by name)'
+ok ((Get-RuleVerdict $LanRuleName.ToLowerInvariant() @($P) @($L) $TR 0 $setup) -eq 'open') 'a look-alike name in other case is not the managed rule'
 $r = Get-KeyLines ('from="100.64.0.20,192.0.2.10" ' + $k)
 ok ($r.Keys.Count -eq 1 -and -not $r.Errors.Count) 'from= with the tailnet AND the LAN address accepted'
 $m = @(Merge-KeyLines @($kf) @('from="100.64.0.20,192.0.2.10" ' + $k))
