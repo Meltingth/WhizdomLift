@@ -243,6 +243,30 @@ ok ((Get-RuleVerdict $LanRuleName @() @($L) $TR 0 $setup) -eq 'open') 'no remote
 ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 0 $null) -eq 'open') 'no LAN context at all'
 ok ((Get-RuleVerdict 'OpenSSH-Server-In-TCP' @($P) @($L) $TR 0 $setup) -eq 'open') 'the same scope in ANOTHER rule is not accepted (only the managed rule, by name)'
 ok ((Get-RuleVerdict $LanRuleName.ToLowerInvariant() @($P) @($L) $TR 0 $setup) -eq 'open') 'a look-alike name in other case is not the managed rule'
+$multi = Ctx @($P) @($L, '192.0.2.30') @($E, $W) @($E, $W) (Format-LanRecord @($P) @($L, '192.0.2.30') @($E, $W))
+ok ((Get-RuleVerdict $LanRuleName @($P) @($L, '192.0.2.30') $TR 0 $multi) -eq 'open') 'both legs as local addresses, even when asked for and recorded (review round 2, 3a)'
+ok ((Get-LanRuleProblem @($P) @($L, '192.0.2.30') $multi) -match 'one of each') '...and it says why'
+
+# overlapping subnets, ARP legs, sshd from= patterns (review round 2)
+ok (Test-PrefixOverlap '192.0.2.20/24' '192.0.2.30/24') 'same /24 on two legs overlaps'
+ok (Test-PrefixOverlap '192.0.2.20/30' '192.0.2.0/24') 'a /30 inside the /24 overlaps'
+ok (-not (Test-PrefixOverlap '192.0.2.21/30' '192.0.2.25/30')) 'neighbouring /30s do not overlap'
+ok (-not (Test-PrefixOverlap '192.0.2.20/24' '198.51.100.7/24')) 'different networks do not overlap'
+ok (-not (Test-PrefixOverlap '169.254.10.1/16' '192.0.2.20/24')) 'link-local on an idle card does not overlap'
+ok (-not (Test-PrefixOverlap 'garbage' '192.0.2.20/24')) 'unparsable -> no overlap claimed'
+function Nb([string] $alias, [string] $mac, [string] $state) { [pscustomobject] @{ InterfaceAlias = $alias; LinkLayerAddress = $mac; State = $state } }
+$legs = @(Get-NeighborLegs @((Nb $E 'D0-00-00-00-00-01' 'Reachable'), (Nb $W '00-00-00-00-00-00' 'Unreachable')))
+ok ($legs.Count -eq 1 -and $legs[0] -eq $E) 'peer resolves on the Ethernet only (the Wi-Fi lookup failed)' ($legs -join ',')
+$legs = @(Get-NeighborLegs @((Nb $E 'D0-00-00-00-00-01' 'Stale'), (Nb $W '1C-00-00-00-00-02' 'Reachable')))
+ok ($legs.Count -eq 2) 'two devices hold the address on two legs -> both listed'
+ok (@(Get-NeighborLegs @((Nb $E '' 'Incomplete'))).Count -eq 0) 'incomplete lookup is not a leg'
+ok (@(Get-NeighborLegs @((Nb $E '00-00-00-00-00-00' 'Reachable'))).Count -eq 0) 'all-zero MAC is not a leg'
+ok (@(Get-NeighborLegs @()).Count -eq 0) 'no neighbour entries'
+foreach ($c in @(@('192.0.2.10', $true), @('100.64.0.20,192.0.2.10', $true), @('192.0.2.0/24', $true), @('192.0.2.*', $true),
+                 @('192.0.2.1?', $true), @('100.64.0.20', $false), @('192.0.2.0/24,!192.0.2.10', $false), @('!192.0.2.10,192.0.2.0/24', $false),
+                 @('198.51.100.0/24', $false), @('', $false))) {
+    ok ((Test-FromAdmits $c[0] $P) -eq $c[1]) "from=`"$($c[0])`" admits $P : $($c[1])"
+}
 $r = Get-KeyLines ('from="100.64.0.20,192.0.2.10" ' + $k)
 ok ($r.Keys.Count -eq 1 -and -not $r.Errors.Count) 'from= with the tailnet AND the LAN address accepted'
 $m = @(Merge-KeyLines @($kf) @('from="100.64.0.20,192.0.2.10" ' + $k))
