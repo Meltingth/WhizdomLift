@@ -139,6 +139,54 @@ ok ((Test-ManagedBlockFirst $moved) -and -not $moved.Contains("`r`nPasswordAuthe
 ok (-not (Test-ManagedBlockFirst $default)) 'the stock file has no block'
 foreach ($line in $BlockBody) { ok ($once.Contains($line + "`r`n")) "block carries: $line" }
 
+# --- LAN peer (owner approved SSH over the LAN, 11 Dec) --------------------
+# 192.0.2.10 = the peer, 192.0.2.20 = this machine on that link, 198.51.100.7 = someone else (documentation values)
+$P = '192.0.2.10'; $L = '192.0.2.20'; $X = '198.51.100.7'
+$TR = '100.64.0.0/10'     # not $TR: PowerShell names are case-insensitive and $r holds a key result by now
+ok ((Split-AddressList '192.0.2.10, 192.0.2.11').Count -eq 2) 'address list split on comma + space'
+ok ((Split-AddressList '192.0.2.10 192.0.2.11').Count -eq 2) 'address list split on space'
+ok ((Split-AddressList '').Count -eq 0) 'empty list'
+ok (@(Split-AddressList $P).Count -eq 1 -and @(Split-AddressList $P)[0] -eq $P) 'one address'
+foreach ($one in @($P, "$P/32", "$P/255.255.255.255", "$P-$P", " $P ")) {
+    ok ((Get-SingleHostIPv4 $one) -eq $P) "single host: '$one'"
+}
+foreach ($many in @('192.0.2.0/24', '192.0.2.10/31', "$P-192.0.2.11", 'Any', 'LocalSubnet', '', '*', 'fd7a:115c:a1e0::1',
+                    '192.0.2.256', '192.0.2', '0.0.0.0/0', '192.0.2.11-192.0.2.10')) {
+    ok ($null -eq (Get-SingleHostIPv4 $many)) "not a single host: '$many'"
+}
+ok (@(Get-LanPeerProblems @($P) $TR).Count -eq 0) 'a plain LAN address is a fine peer'
+ok (@(Get-LanPeerProblems @($P, $X) $TR).Count -eq 0) 'two plain peers'
+foreach ($badPeer in @('100.64.0.5', '0.0.0.0', '255.255.255.255', '127.0.0.1', '224.0.0.1', '240.0.0.1', '192.0.2.0/24',
+                       "$P/32", 'Any', '', 'garbage', "$P-$P")) {
+    ok (@(Get-LanPeerProblems @($badPeer) $TR).Count -eq 1) "refused as -LanPeer: '$badPeer'" ((Get-LanPeerProblems @($badPeer) $TR) -join '|')
+}
+
+# rule verdicts: only the managed rule, by name, from single hosts to single hosts
+$G = '{2B88BD6C-0000-0000-0000-000000000000}'
+ok ((Get-RuleVerdict 'OpenSSH-Server-In-TCP' @('100.64.0.0/255.192.0.0') @('Any') $TR 0) -eq 'tailnet-remote') 'stock rule narrowed to the tailnet'
+ok ((Get-RuleVerdict $G @('Any') @('100.64.0.10') $TR 0) -eq 'tailscale-local') 'Tailscale-In: only to the Tailscale address'
+ok ((Get-RuleVerdict $G @('Any') @('100.64.0.10') $TR 1) -eq 'open') 'Tailscale-In with a weak/forwarding interface is not trusted'
+ok ((Get-RuleVerdict 'OpenSSH-Server-In-TCP' @('Any') @('Any') $TR 0) -eq 'open') 'stock rule wide open'
+ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 0) -eq 'lan-peer') 'LAN rule from one host to one host (-Check without -LanPeer)'
+ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 0 @($P) @($L)) -eq 'lan-peer') 'LAN rule matching -LanPeer/-LanLocal'
+ok ((Get-RuleVerdict $LanRuleName @("$P/255.255.255.255") @("$L/255.255.255.255") $TR 0 @($P) @($L)) -eq 'lan-peer') 'LAN rule as the firewall may print it (/255.255.255.255)'
+ok ((Get-RuleVerdict $LanRuleName @($P, $X) @($L) $TR 0 @($P, $X) @($L)) -eq 'lan-peer') 'two listed peers'
+ok ((Get-RuleVerdict $LanRuleName @($P) @($L) $TR 1) -eq 'lan-peer') 'LAN rule stays accepted with a weak interface: the remote single host is what binds it'
+ok ((Get-RuleVerdict $LanRuleName @($X) @($L) $TR 0 @($P) @($L)) -eq 'open') 'LAN rule admitting someone not in -LanPeer'
+ok ((Get-RuleVerdict $LanRuleName @($P, $X) @($L) $TR 0 @($P) @($L)) -eq 'open') 'LAN rule with one extra peer not in -LanPeer'
+ok ((Get-RuleVerdict $LanRuleName @($P) @($X) $TR 0 @($P) @($L)) -eq 'open') 'LAN rule to a local address not in -LanLocal'
+ok ((Get-RuleVerdict $LanRuleName @('Any') @($L) $TR 0) -eq 'open') 'LAN rule from Any'
+ok ((Get-RuleVerdict $LanRuleName @('192.0.2.0/24') @($L) $TR 0) -eq 'open') 'LAN rule from a whole subnet'
+ok ((Get-RuleVerdict $LanRuleName @('LocalSubnet') @($L) $TR 0) -eq 'open') 'LAN rule from LocalSubnet'
+ok ((Get-RuleVerdict $LanRuleName @($P) @('Any') $TR 0) -eq 'open') 'LAN rule to any local address'
+ok ((Get-RuleVerdict $LanRuleName @() @($L) $TR 0) -eq 'open') 'LAN rule with no remote address'
+ok ((Get-RuleVerdict 'OpenSSH-Server-In-TCP' @($P) @($L) $TR 0) -eq 'open') 'single hosts in ANOTHER rule are not accepted (only the managed rule, by name)'
+ok ((Get-RuleVerdict $LanRuleName.ToLowerInvariant() @($P) @($L) $TR 0) -eq 'open') 'a look-alike name in other case is not the managed rule'
+$r = Get-KeyLines ('from="100.64.0.20,192.0.2.10" ' + $k)
+ok ($r.Keys.Count -eq 1 -and -not $r.Errors.Count) 'from= with the tailnet AND the LAN address accepted'
+$m = @(Merge-KeyLines @($kf) @('from="100.64.0.20,192.0.2.10" ' + $k))
+ok ($m.Count -eq 1 -and $m[0].StartsWith('from="100.64.0.20,192.0.2.10"')) 're-staging the peer key with its LAN address replaces the old from= line' ($m -join ' | ')
+
 Write-Host ''
 Write-Host ("{0} checks, {1} failure(s)" -f $script:count, $script:fails)
 if ($script:fails) { exit 1 } else { exit 0 }

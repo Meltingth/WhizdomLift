@@ -53,10 +53,22 @@
     Refuses to run the setup inside an SSH session (step 6 restarts sshd, which would cut that
     session off half way). Every setup run writes a transcript: docs\ops\ssh_setup_<date>_<time>.txt
 
+    LAN peer (-LanPeer / -LanLocal). Later on 11 Dec the owner connected the Gateway and the Dell
+    by a direct Ethernet link and approved SSH over the LAN in both directions (record:
+    docs/ops/2026-12-11_ssh_tailscale.md). With -LanPeer <peer IP> -LanLocal <this machine's IP on that link>, step 2
+    also keeps ONE extra rule, WhizdomLift-SSH-In-LAN: TCP 22 to sshd, from those single peer
+    addresses only, to those single local addresses only, on the interface(s) holding them, edge
+    traversal blocked (removed and re-created on every run, so it is always exactly that). The firewall check accepts that rule - and only that rule, by name -
+    when every remote and local address in it is a single IPv4 host (and, when -LanPeer/-LanLocal
+    are given, one of those). Run without -LanPeer, the setup leaves an existing LAN rule alone;
+    remove it with: Remove-NetFirewallRule -Name WhizdomLift-SSH-In-LAN
+    An IP filter on a shared LAN is not an identity (any device on the segment can claim the
+    peer's address); the key is. Stage the peer's key with its LAN address in from= as well.
+
     Security note. Windows OpenSSH normally gives an administrator who logs in with a key a full
     administrator token - no UAC prompt. Whoever holds an authorized private key can therefore do
     anything on this machine an elevated console can. That is why each key is pinned with from=
-    to its owner's tailnet address.
+    to its owner's address(es).
 
 .PARAMETER Check
     Report only: no changes, no elevation needed. Without elevation some items read "needs
@@ -67,11 +79,22 @@
     Default: %USERPROFILE%\.ssh\peers
 
 .PARAMETER TailnetRange
-    The only sources allowed to reach port 22. Default 100.64.0.0/10 (Tailscale's range).
+    Sources allowed to reach port 22 through OpenSSH-Server-In-TCP. Default 100.64.0.0/10 (Tailscale's range).
+
+.PARAMETER LanPeer
+    Single IPv4 address(es) of the LAN peer(s) allowed to reach port 22, comma-separated (a string,
+    split by the script: -File passes '1,2' as one string - CLAUDE.md 6.19). Needs -LanLocal.
+
+.PARAMETER LanLocal
+    This machine's own IPv4 address(es) on the link to the peer, comma-separated. Needs -LanPeer.
 
 .EXAMPLE
     # elevated PowerShell ("Run as administrator"):
     powershell -NoProfile -ExecutionPolicy Bypass -File D:\WhizdomLift\scripts\setup_ssh_tailscale.ps1
+
+.EXAMPLE
+    # elevated, also allow the LAN peer (peer address, then this machine's address on that link):
+    powershell -NoProfile -ExecutionPolicy Bypass -File D:\WhizdomLift\scripts\setup_ssh_tailscale.ps1 -LanPeer 192.0.2.10 -LanLocal 192.0.2.20
 
 .EXAMPLE
     # any PowerShell, changes nothing:
@@ -81,7 +104,9 @@
 param(
     [switch] $Check,
     [string] $KeysFrom = '',
-    [string] $TailnetRange = '100.64.0.0/10'
+    [string] $TailnetRange = '100.64.0.0/10',
+    [string] $LanPeer = '',
+    [string] $LanLocal = ''
 )
 
 # ------------------------------------------------------------------ settings
@@ -108,6 +133,7 @@ $Expected = [ordered]@{
 # One public key per line: optional from="..." (no spaces), key type, base64, optional comment.
 $KeyPattern = '^(?:from="[^"\s]+"\s+)?(?:ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa)\s+[A-Za-z0-9+/]+={0,3}(?:\s+[ -~]*)?$'
 $PowerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$LanRuleName = 'WhizdomLift-SSH-In-LAN'      # the only rule the firewall check accepts for a LAN peer
 
 # ------------------------------------------------------------------ pure helpers (tests dot-source this file)
 function ConvertTo-IPv4Number([string] $ip) {
@@ -210,6 +236,60 @@ function Test-ReachesSshd($protocol, $localPorts, [string] $program, [string] $p
     return ($program -eq '' -or $program -eq 'Any' -or $program -like '*\sshd.exe')
 }
 
+function Split-AddressList([string] $text) {
+    # '192.0.2.10, 192.0.2.11' or '192.0.2.10 192.0.2.11' -> two entries (a string parameter, CLAUDE.md 6.19)
+    return @(([string] $text) -split '[,\s]+' | Where-Object { $_ -ne '' })
+}
+
+function Get-SingleHostIPv4([string] $entry) {
+    # 'a.b.c.d', 'a.b.c.d/32', 'a.b.c.d/255.255.255.255' or 'a.b.c.d-a.b.c.d' -> 'a.b.c.d'; anything
+    # that stands for more than one address (or none, or a keyword) -> $null.
+    $e = ([string] $entry).Trim()
+    $ip = ($e -split '[/-]', 2)[0]
+    if ($null -eq (ConvertTo-IPv4Number $ip)) { return $null }
+    if (Test-InRange $e "$ip/32") { return $ip }
+    return $null
+}
+
+function Get-LanPeerProblems($peers, [string] $range) {
+    # Why these -LanPeer entries must be refused (empty = fine). Pure: no machine state.
+    $problems = @()
+    foreach ($p in @($peers)) {
+        $ip = Get-SingleHostIPv4 $p
+        if ($null -eq $ip -or $ip -ne ([string] $p).Trim()) { $problems += "'$p' is not one plain IPv4 address"; continue }
+        $n = ConvertTo-IPv4Number $ip
+        if (Test-InRange $ip $range) { $problems += "$ip is inside the tailnet range - it needs no LAN rule" }
+        elseif ($n -eq 0 -or $n -eq 4294967295) { $problems += "$ip is not a host address" }
+        elseif (Test-InRange $ip '127.0.0.0/8') { $problems += "$ip is loopback" }
+        elseif (Test-InRange $ip '224.0.0.0/3') { $problems += "$ip is multicast/reserved" }
+    }
+    return $problems
+}
+
+function Get-RuleVerdict([string] $name, $remote, $local, [string] $range, [int] $weakCount, $lanPeers = @(), $lanLocals = @()) {
+    # How an enabled inbound allow rule that reaches sshd on 22 is scoped:
+    #   tailnet-remote   every remote address is inside the tailnet
+    #   tailscale-local  every LOCAL address is the Tailscale one (trusted only with no weak/forwarding interface)
+    #   lan-peer         the managed LAN rule (by name) from single IPv4 hosts to single IPv4 hosts - and,
+    #                    when -LanPeer/-LanLocal are given, only those
+    #   open             anything else
+    if (Test-AllInRange $remote $range) { return 'tailnet-remote' }
+    if ((Test-AllInRange $local $range) -and $weakCount -eq 0) { return 'tailscale-local' }
+    if ($name -ceq $LanRuleName) {
+        $r = @(@($remote) | ForEach-Object { [string] $_ } | Where-Object { $_ -ne '' })
+        $l = @(@($local) | ForEach-Object { [string] $_ } | Where-Object { $_ -ne '' })
+        $rh = @($r | ForEach-Object { Get-SingleHostIPv4 $_ })
+        $lh = @($l | ForEach-Object { Get-SingleHostIPv4 $_ })
+        $single = $r.Count -and $l.Count -and -not @($rh | Where-Object { $null -eq $_ }).Count -and -not @($lh | Where-Object { $null -eq $_ }).Count
+        if ($single) {
+            $peersOk = (-not @($lanPeers).Count) -or -not @($rh | Where-Object { @($lanPeers) -notcontains $_ }).Count
+            $localsOk = (-not @($lanLocals).Count) -or -not @($lh | Where-Object { @($lanLocals) -notcontains $_ }).Count
+            if ($peersOk -and $localsOk) { return 'lan-peer' }
+        }
+    }
+    return 'open'
+}
+
 function Get-UntrustedInterfaces($interfaces) {
     # Interfaces that would accept a packet addressed to ANOTHER local IP (the Tailscale one):
     # weak host receive, or forwarding (Windows applies the strong host model only to
@@ -303,8 +383,8 @@ function Stop-Here([string] $msg, [int] $code) {
     exit $code
 }
 
-function Get-FirewallVerdict([string] $range) {
-    $lines = @(); $ok = $true
+function Get-FirewallVerdict([string] $range, $lanPeers = @(), $lanLocals = @()) {
+    $lines = @(); $ok = $true; $lanRules = @()
     foreach ($p in Get-NetFirewallProfile -PolicyStore ActiveStore) {
         $lines += ('profile {0}: enabled={1}, default inbound={2}' -f $p.Name, $p.Enabled, $p.DefaultInboundAction)
         if ([string] $p.Enabled -ne 'True' -or [string] $p.DefaultInboundAction -eq 'Allow') {
@@ -338,17 +418,22 @@ function Get-FirewallVerdict([string] $range) {
         }
         if (-not (Test-ReachesSshd $pf.Protocol $pf.LocalPort ([string] $ap.Program) $pkg $svc)) { continue }
         $hits++
-        $remoteOk = Test-AllInRange $af.RemoteAddress $range
-        $localOk  = (Test-AllInRange $af.LocalAddress $range) -and -not $weak.Count
-        $how = if ($remoteOk) { 'remote inside the tailnet' } elseif ($localOk) { 'only to the Tailscale address' } else { 'OPEN BEYOND THE TAILNET' }
+        $verdict = Get-RuleVerdict ([string] $r.Name) $af.RemoteAddress $af.LocalAddress $range $weak.Count $lanPeers $lanLocals
+        $how = switch ($verdict) {
+            'tailnet-remote'  { 'remote inside the tailnet' }
+            'tailscale-local' { 'only to the Tailscale address' }
+            'lan-peer'        { 'LAN peer only (single hosts)' }
+            default           { 'OPEN BEYOND THE TAILNET AND THE LAN PEER' }
+        }
         $lines += ('rule {0} [{1}] profile={2} remote={3} local={4} -> {5}' -f $r.Name, $r.DisplayName, $r.Profile,
                    (@($af.RemoteAddress) -join ','), (@($af.LocalAddress) -join ','), $how)
-        if (-not ($remoteOk -or $localOk)) { $ok = $false }
+        if ($verdict -eq 'lan-peer') { $lanRules += ('from {0} to {1}' -f (@($af.RemoteAddress) -join ','), (@($af.LocalAddress) -join ',')) }
+        if ($verdict -eq 'open') { $ok = $false }
     }
     if ($packaged) { $lines += "($packaged rule(s) open on TCP 22 by port and program are scoped to an app package - they cannot apply to sshd)" }
     if ($otherService) { $lines += "($otherService rule(s) open on TCP 22 by port and program are scoped to another service - they cannot apply to sshd)" }
     if (-not $hits) { $lines += 'no enabled inbound allow rule reaches TCP 22 (sshd cannot be reached from any network)' }
-    return @{ Ok = $ok; Hits = $hits; Lines = $lines }
+    return @{ Ok = $ok; Hits = $hits; Lines = $lines; LanRules = $lanRules }
 }
 
 function Show-Summary([bool] $elevated) {
@@ -373,11 +458,14 @@ function Show-Summary([bool] $elevated) {
     Write-Host ('listening on TCP 22:     {0}' -f $(if ($listen.Count) { (@($listen | ForEach-Object { $_.LocalAddress }) -join ', ') + ' by ' + ($owners -join ',') } else { 'nothing' }))
     if (-not $listen.Count) { $ok = $false; $notes += 'nothing listens on TCP 22' }
 
+    $script:lanSummary = ''
     if ($elevated) {
-        $fw = Get-FirewallVerdict $TailnetRange
+        $fw = Get-FirewallVerdict $TailnetRange $script:lanPeers $script:lanLocals
         Write-Host 'firewall:'
         $fw.Lines | ForEach-Object { Write-Host "    $_" }
-        if (-not $fw.Ok) { $ok = $false; $notes += 'port 22 is reachable from outside the tailnet' }
+        if (-not $fw.Ok) { $ok = $false; $notes += 'port 22 is reachable from outside the tailnet and the LAN peer' }
+        if (@($fw.LanRules).Count) { $script:lanSummary = ' and the LAN peer (' + (@($fw.LanRules) -join '; ') + ')' }
+        if (@($script:lanPeers).Count -and -not @($fw.LanRules).Count) { $ok = $false; $notes += "-LanPeer was given but no $LanRuleName rule admits it" }
     } else { Write-Host 'firewall:                needs elevation to read on this machine'; $notes += 'firewall not verified (no elevation)' }
 
     if (Test-Path -LiteralPath $cfgPath) {
@@ -432,7 +520,7 @@ function Show-Summary([bool] $elevated) {
         else { Write-Host "    $($pub.Name): readable only with elevation" }
     }
     Write-Host ''
-    if ($ok -and $elevated) { Write-Host 'READY: key-only sshd, reachable from the tailnet only, with the keys above authorized.' }
+    if ($ok -and $elevated) { Write-Host "READY: key-only sshd, reachable from the tailnet$($script:lanSummary) only, with the keys above authorized." }
     elseif ($ok) { Write-Host 'NO PROBLEM FOUND in what could be read without elevation - run elevated for the full check.' }
     else { Write-Host 'NOT READY:'; $notes | ForEach-Object { Write-Host "  - $_" } }
     if (-not $elevated -and $ok) { $notes | ForEach-Object { Write-Host "  - $_" } }
@@ -442,6 +530,36 @@ function Show-Summary([bool] $elevated) {
 # ------------------------------------------------------------------ preflight
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $elevated = ([Security.Principal.WindowsPrincipal] $identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+# -LanPeer / -LanLocal: checked before anything else, in -Check too (the firewall verdict uses them).
+$script:lanPeers = @(Split-AddressList $LanPeer)
+$script:lanLocals = @(Split-AddressList $LanLocal)
+if ([bool] $script:lanPeers.Count -ne [bool] $script:lanLocals.Count) {
+    Write-Host 'REFUSED - nothing was changed: -LanPeer and -LanLocal go together (the peer address, and this machine''s address on that link).'
+    exit 1
+}
+if ($script:lanPeers.Count) {
+    $null = Test-InRange '100.64.0.1' $TailnetRange      # throws now on a malformed -TailnetRange
+    $bad = @(Get-LanPeerProblems $script:lanPeers $TailnetRange)
+    $mineObj = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                 Where-Object { [string] $_.InterfaceAlias -notlike 'Tailscale*' -and [string] $_.InterfaceAlias -notlike 'Loopback*' })
+    $mine = @($mineObj | ForEach-Object { [string] $_.IPAddress })
+    # The LAN rule is also bound to the interface(s) holding -LanLocal: two networks here reuse one
+    # subnet (building Wi-Fi and the Ethernet link), so the address alone is not where a packet came in.
+    $script:lanAliases = @($mineObj | Where-Object { $script:lanLocals -contains [string] $_.IPAddress } |
+                           ForEach-Object { [string] $_.InterfaceAlias } | Sort-Object -Unique)
+    foreach ($l in $script:lanLocals) {
+        $ip = Get-SingleHostIPv4 $l
+        if ($null -eq $ip -or $ip -ne ([string] $l).Trim()) { $bad += "-LanLocal '$l' is not one plain IPv4 address" }
+        elseif ($mine -notcontains $ip) { $bad += "-LanLocal $ip is not an address of this machine's LAN interfaces (have: $($mine -join ', '))" }
+    }
+    foreach ($p in $script:lanPeers) { if ($mine -contains ([string] $p).Trim()) { $bad += "-LanPeer $p is this machine's own address" } }
+    if ($bad.Count) {
+        Write-Host 'REFUSED - nothing was changed:'
+        $bad | ForEach-Object { Write-Host "  - $_" }
+        exit 1
+    }
+}
 
 if ($Check) {
     Show-Summary $elevated | Out-Null
@@ -465,6 +583,7 @@ $transcript = Join-Path $root ('docs\ops\ssh_setup_{0}.txt' -f $stamp)
 Start-Transcript -Path $transcript | Out-Null
 $script:transcribing = $true
 Write-Host ('elevated as {0} on {1}; tailnet range {2}; keys from {3}' -f $identity.Name, $env:COMPUTERNAME, $TailnetRange, $KeysFrom)
+if ($script:lanPeers.Count) { Write-Host ('LAN peer {0} -> this machine {1} (rule {2})' -f ($script:lanPeers -join ','), ($script:lanLocals -join ','), $LanRuleName) }
 
 # ------------------------------------------------------------------ 1. install
 Step '1. OpenSSH Server'
@@ -484,7 +603,7 @@ else {
 if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { Stop-Here 'sshd.exe is present but the sshd service is not' 3 }
 
 # ------------------------------------------------------------------ 2. firewall
-Step "2. Firewall: TCP 22 from $TailnetRange only"
+Step $(if ($script:lanPeers.Count) { "2. Firewall: TCP 22 from $TailnetRange and the LAN peer only" } else { "2. Firewall: TCP 22 from $TailnetRange only" })
 $rule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
 if ($rule) {
     Set-NetFirewallRule -Name $ruleName -RemoteAddress $TailnetRange -Enabled True
@@ -494,9 +613,23 @@ if ($rule) {
         -LocalPort 22 -Action Allow -Program $sshdExe -RemoteAddress $TailnetRange -Profile Any -Enabled True | Out-Null
     Write-Host "created $ruleName for remote $TailnetRange (the installation had not created one)"
 }
-$fw = Get-FirewallVerdict $TailnetRange
+$lanRule = Get-NetFirewallRule -Name $LanRuleName -ErrorAction SilentlyContinue
+if ($script:lanPeers.Count) {
+    # Removed and re-created, so the rule is exactly this whatever was edited into it by hand.
+    if ($lanRule) { Remove-NetFirewallRule -Name $LanRuleName }
+    New-NetFirewallRule -Name $LanRuleName -DisplayName 'WhizdomLift SSH from the LAN peer (sshd)' -Direction Inbound -Protocol TCP `
+        -LocalPort 22 -Action Allow -Program $sshdExe -RemoteAddress $script:lanPeers -LocalAddress $script:lanLocals `
+        -InterfaceAlias $script:lanAliases -Profile Any -EdgeTraversalPolicy Block -Enabled True `
+        -Description 'Managed by scripts/setup_ssh_tailscale.ps1 (-LanPeer/-LanLocal). Remove with Remove-NetFirewallRule -Name WhizdomLift-SSH-In-LAN' | Out-Null
+    Write-Host ('{0} {1}: TCP 22 from {2} to {3} on {4} only' -f $(if ($lanRule) { 're-created' } else { 'created' }), $LanRuleName,
+                ($script:lanPeers -join ','), ($script:lanLocals -join ','), ($script:lanAliases -join ','))
+} elseif ($lanRule) {
+    Write-Host "kept the existing $LanRuleName (no -LanPeer given) - remove it with: Remove-NetFirewallRule -Name $LanRuleName"
+}
+$fw = Get-FirewallVerdict $TailnetRange $script:lanPeers $script:lanLocals
 $fw.Lines | ForEach-Object { Write-Host "    $_" }
-if (-not $fw.Ok) { Stop-Here 'TCP 22 can still be reached from outside the tailnet (rules marked above) - sshd was NOT started. Narrow or disable those rules, then run again.' 3 }
+if (-not $fw.Ok) { Stop-Here 'TCP 22 can still be reached from outside the tailnet and the LAN peer (rules marked above) - sshd was NOT (re)started. Narrow or disable those rules, then run again.' 3 }
+if ($script:lanPeers.Count -and -not @($fw.LanRules).Count) { Stop-Here "$LanRuleName was written but the firewall does not read it back as admitting the LAN peer - sshd was NOT (re)started." 3 }
 
 # ------------------------------------------------------------------ 3. first start
 Step '3. Host keys and C:\ProgramData\ssh'
