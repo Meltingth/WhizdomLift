@@ -212,20 +212,31 @@ Capture ทำงานแบบ **รับอย่างเดียว**: lo
 
 ## 8. เครือข่ายและวิธีเชื่อมต่อที่เสนอ
 
+> 🔄 **แก้ไขหลังส่งรอบแรก (11 ธ.ค. 2026):** ตอนตรวจ baseline ยังไม่มีสาย LAN ถึง Server หลังจากนั้น**มีเส้นทาง LAN ตรงแล้ว**
+> และ**เจ้าของสั่งให้ Gateway ต่อหา Server ทาง LAN ไม่ใช้ Tailscale** ⇒ ข้อเสนอเดิมที่ให้วิ่งบน tailnet ถูกแทนด้วยข้อเสนอข้างล่าง
+> (ค่า address จริงอยู่ในรายงาน local)
+
 สิ่งที่รู้ แยกตามที่มา:
 
-- **วัดจาก Gateway:** สองเครื่องถึงกันได้ผ่าน VPN (Tailscale tailnet เดียวกัน) latency ระดับ 100 ms · ping ข้าม LAN ไปยัง address ฝั่ง Server ไม่ตอบ
-- **จากบันทึก (`docs/ops/`):** LAN ของสองไซต์ใช้ subnet ซ้ำกัน จึงไม่มีเส้นทาง LAN ตรง
-- **Server รายงาน (Gateway อ่าน policy เองไม่ได้):** tailnet policy ระหว่างสองเครื่องตอนนี้เปิดเฉพาะ `tcp:22`
-- **ยังไม่ได้ทดสอบ:** คุณภาพเส้นทางในระยะยาว (วัดแค่ไม่กี่ครั้ง) และการกลับมาต่อ VPN เองหลังรีบูตโดยไม่มีใคร logon
+- **วัดจาก Gateway (หลังต่อสาย):** Server ตอบ ping ทางขา Ethernet ของ Gateway โดยตรง (เป็น ARP neighbour ไม่ผ่านเราเตอร์หรือ VPN)
+  latency 3–8 ms · ทาง Wi-Fi ของ Gateway ไม่มีใครตอบที่ address นั้น
+- **วัดจาก Gateway:** พอร์ต `22` ของ Server ทาง LAN ยัง **timeout** — ฝั่ง Server ยังรับ SSH เฉพาะจาก address tailnet ของ Gateway
+  (ทั้ง firewall, `AllowUsers` และ `from=` ของ key ตามที่บันทึกใน `docs/ops/`) ⇒ ฝั่ง Server ต้องเปิดรับ address LAN ของ Gateway ก่อน
+- **ข้อควรระวังที่วัดได้:** Gateway มีสองขาอยู่ใน subnet เดียวกัน (Wi-Fi ของอาคาร กับ Ethernet ที่ต่อไป Server) Windows เลือกขา
+  Ethernet เพราะ metric ต่ำกว่า (291 กับ 306) — ถ้าขา Ethernet หลุด traffic ไป address ของ Server จะออกทาง Wi-Fi ของอาคาร
+  ซึ่งอุปกรณ์อื่นอาจถือ address เดียวกันอยู่ได้ (DHCP ของอาคาร) และในเส้น Ethernet เองก็มีอุปกรณ์อื่นอยู่ด้วย ไม่ใช่สายเฉพาะสองเครื่อง
+- **ยังไม่ได้ทดสอบ:** คุณภาพเส้นทาง LAN ในระยะยาว และพอร์ตอื่นนอกจาก ping/22
 
 ข้อเสนอ:
 
-- Gateway เป็น **MQTT client ฝั่งเดียว**: ต่อออกไปหา broker บน Server ที่ `8883` (MQTT 5 + TLS ตาม Contract)
+- Gateway เป็น **MQTT client ฝั่งเดียว**: ต่อออกไปหา broker บน Server ที่ `8883` ทาง LAN (MQTT 5 + TLS ตาม Contract)
   และรับ application ACK ทาง subscription `delivery/acks` ใน session เดียวกัน ⇒ ไม่ต้องเปิดพอร์ตขาเข้าบน Gateway เพิ่ม
-- ต้องเพิ่ม: (1) grant ใน tailnet policy ให้ Gateway → Server `tcp:8883` (2) firewall rule ฝั่ง Server ที่รับเฉพาะ address tailnet ของ Gateway
-  (3) certificate ของ broker ที่ SAN ตรงกับชื่อ/address ที่ Gateway ใช้ต่อ
-- TLS ยังต้องใช้แม้อยู่ใน tailnet (Contract: TLS 1.2+, ไม่มี 1883 บน LAN)
+- ต้องเพิ่ม: (1) firewall rule ฝั่ง Server ที่รับ `tcp:8883` เฉพาะจาก address LAN ของ Gateway บนขา LAN นั้น
+  (2) certificate ของ broker ที่ SAN ตรงกับ address/ชื่อที่ Gateway ใช้ต่อ และ Gateway **ต้องตรวจ certificate ทุกครั้ง** —
+  การกรองด้วย IP บน LAN ที่มีอุปกรณ์อื่นร่วมอยู่ ยืนยันตัวตนอะไรไม่ได้ (IP ปลอมได้) ต่างจาก tailnet ที่ตัวตนผูกกับ key
+  (3) ควรปักเส้นทางไป Server ไว้ที่ขา Ethernet (host route) หรือย้ายเส้น Ethernet ไป subnet ที่ไม่ซ้ำกับ Wi-Fi ของอาคาร
+  — ทั้งสองอย่างต้องใช้สิทธิ์ admin เจ้าของตัดสิน
+- TLS ยังต้องใช้แม้อยู่ใน LAN (Contract: TLS 1.2+, ไม่มี 1883 บน LAN)
 - **เวลา:** นาฬิกา Gateway ไม่ได้ sync ต่อเนื่อง (ตั้งวันละครั้ง เลื่อนราว 5 วิ/วัน)
   ⇒ ก่อนวัด latency ข้ามเครื่อง (U08) หรืออ้าง `clockQuality = SYNCED` ต้องตั้ง time sync ต่อเนื่องทั้งสองเครื่อง (ต้องใช้สิทธิ์ admin — เจ้าของตัดสิน)
 - การเลือก transport เป็นของ Architect — ข้างบนคือข้อเสนอจากฝั่ง Gateway เท่านั้น
@@ -237,7 +248,7 @@ Capture ทำงานแบบ **รับอย่างเดียว**: lo
 
 1. **ยืนยัน binding ของลิฟต์**: `LIFT=n` ↔ `W-0n` ↔ UUID และ Gateway จะอ่าน binding นี้จากไหน (ข้อ 2)
 2. **Contract ที่ใช้จริง**: version + tree hash + commit ที่ Server ยึด และสถานะ G-A (ข้อ 7)
-3. **TEST MQTT endpoint**: ชื่อ/address บน tailnet, port, MQTT version, CA certificate, ชื่อใน certificate
+3. **TEST MQTT endpoint**: address บน LAN (เจ้าของเลือก LAN แทน tailnet 11 ธ.ค.), port, MQTT version, CA certificate, ชื่อใน certificate
 4. **Identity ของ TEST realm** จาก registry: `organizationId`, `testSiteId`, `simGatewayId`, `elevatorId` ของลิฟต์ทดสอบ,
    `producerId` + ขั้นตอน enrollment/`producerEpoch`, และ `clientId` ที่ให้ใช้
 5. **Topic / ACL ที่ render แล้ว** สำหรับ principal ของ Gateway: topic string จริงใต้ `lms-sim/v2/…`, สิทธิ์ publish/subscribe,
