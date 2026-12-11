@@ -343,9 +343,11 @@ function Test-PrefixOverlap([string] $a, [string] $b) {
     return ($loA -le ($loB + $sb - 1) -and $loB -le ($loA + $sa - 1))
 }
 
-function Get-NeighborLegs($neighbors) {
+function Get-NeighborLegs($neighbors, [switch] $Confirmed) {
     # Interfaces on which an address resolved to a real link-layer address (Get-NetNeighbor objects).
-    $resolved = @('Reachable', 'Stale', 'Delay', 'Probe', 'Permanent')
+    # -Confirmed: only entries the peer has answered for just now (Reachable) or static ones - a Stale,
+    # Delay or Probe entry is an old cache line, not an answer (review round 3).
+    $resolved = if ($Confirmed) { @('Reachable', 'Permanent') } else { @('Reachable', 'Stale', 'Delay', 'Probe', 'Permanent') }
     return @(@($neighbors) | Where-Object { $resolved -contains [string] $_.State -and
              @('', '00-00-00-00-00-00', 'FF-FF-FF-FF-FF-FF') -notcontains [string] $_.LinkLayerAddress } |
              ForEach-Object { [string] $_.InterfaceAlias } | Sort-Object -Unique)
@@ -354,12 +356,18 @@ function Get-NeighborLegs($neighbors) {
 function Test-FromAdmits([string] $patterns, [string] $ip) {
     # sshd from="pattern-list" for one IPv4 client: a negated match (!x) refuses, otherwise any
     # match admits. Patterns: address, CIDR, or * ? wildcards.
+    # A list sshd would reject as malformed (empty element, CIDR with host bits set, '[' or ']') admits
+    # nobody: sshd then refuses the key from every address (review round 3, from OpenSSH addrmatch.c).
     $hit = $false
     foreach ($raw in ([string] $patterns).Split(',')) {
         $pat = $raw.Trim(); $neg = $pat.StartsWith('!'); if ($neg) { $pat = $pat.Substring(1) }
-        if ($pat -eq '') { continue }
+        if ($pat -eq '' -or $pat -match '[\[\]]') { return $false }
         $m = $false
-        if ($pat -match '^[\d.]+/\d{1,2}$') { try { $m = Test-InRange $ip $pat } catch { $m = $false } }
+        if ($pat -match '^([\d.]+)/(\d{1,2})$') {
+            $base = ConvertTo-IPv4Number $Matches[1]; $len = [int] $Matches[2]
+            if ($null -eq $base -or $len -gt 32 -or ($base % [long] [math]::Pow(2, 32 - $len)) -ne 0) { return $false }
+            try { $m = Test-InRange $ip $pat } catch { return $false }
+        }
         else { $m = $ip -like $pat }
         if ($m -and $neg) { return $false }
         if ($m) { $hit = $true }
@@ -564,7 +572,9 @@ function Get-FirewallVerdict([string] $range, $lanWant = @{}) {
         }
         if ($lan -and $verdict -eq 'open') {
             $why = if ($weak.Count) { 'a weak-host/forwarding interface exists' } else { Get-LanRuleProblem $af.RemoteAddress $af.LocalAddress $lan }
-            $how += " ($why)"
+            # Who it admits decides the label: other sources -> open; only a binding/record/link mismatch -> not exact.
+            $wide = $weak.Count -or ($why -match '^(its addresses are not single|it admits |it is scoped to local |it is for )')
+            $how = $(if ($wide) { 'OPEN BEYOND THE TAILNET AND THE LAN PEER' } else { 'NOT EXACTLY THE LAN PEER' }) + " ($why)"
         }
         $lines += ('rule {0} [{1}] profile={2} remote={3} local={4}{5} -> {6}' -f $r.Name, $r.DisplayName, $r.Profile,
                    (@($af.RemoteAddress) -join ','), (@($af.LocalAddress) -join ','), $bound, $how)
@@ -734,12 +744,21 @@ if ($script:lanPeers.Count) {
         foreach ($p in $script:lanPeers) {
             $peerIp = ([string] $p).Trim()
             if (-not (Test-InRange $peerIp $mySubnet)) { $bad += "-LanPeer $peerIp is not in the subnet of -LanLocal ($mySubnet)"; continue }
-            # One echo from -LanLocal so the neighbour cache holds the peer if it is on that link; the
-            # reply itself does not matter (ARP comes first, and the peer may drop ICMP).
+            # The peer must answer on the -LanLocal interface NOW: an old cache line proves nothing. The setup
+            # (elevated) drops the cached entry first so the ping forces a fresh ARP; -Check changes nothing
+            # and waits for the cache to confirm. One echo from -LanLocal, then up to 10 s for Reachable.
+            if (-not $Check -and $elevated) { Remove-NetNeighbor -IPAddress $peerIp -InterfaceAlias $alias -Confirm:$false -ErrorAction SilentlyContinue }
             $null = Invoke-Native 'ping.exe' @('-n', '1', '-w', '1000', '-S', $localIp, $peerIp)
+            $confirmed = @()
+            for ($t = 0; $t -lt 20 -and $confirmed -notcontains $alias; $t++) {
+                $confirmed = @(Get-NeighborLegs @(Get-NetNeighbor -IPAddress $peerIp -AddressFamily IPv4 -ErrorAction SilentlyContinue) -Confirmed)
+                if ($confirmed -notcontains $alias) { Start-Sleep -Milliseconds 500 }
+            }
             $legs = @(Get-NeighborLegs @(Get-NetNeighbor -IPAddress $peerIp -AddressFamily IPv4 -ErrorAction SilentlyContinue))
-            if ($legs -notcontains $alias) {
-                $bad += "-LanPeer $peerIp does not answer ARP on '$alias' (from $localIp): is the cable in and the peer switched on? If the link is down, wait - do not use another address"
+            if ($confirmed -notcontains $alias) {
+                $elsewhere = @($legs | Where-Object { $_ -ne $alias })
+                if ($elsewhere.Count) { $bad += "-LanPeer $peerIp answers on '$($elsewhere -join ',')', not on '$alias' which holds -LanLocal $localIp - check -LanLocal" }
+                else { $bad += "-LanPeer $peerIp did not answer ARP on '$alias' (from $localIp) within 10 s: is the cable in and the peer switched on? If the link is down, wait - do not use another address" }
                 continue
             }
             if ($legs.Count -gt 1) { $script:lanWarnings += "-LanPeer $peerIp also resolves on " + (@($legs | Where-Object { $_ -ne $alias }) -join ', ') + ' - another device holds that address on a network that reuses the subnet' }
@@ -828,7 +847,7 @@ if ($script:lanPeers.Count) {
     } catch {
         $err = $_.Exception.Message
         $now = Get-NetFirewallRule -Name $LanRuleName -ErrorAction SilentlyContinue
-        $state = if ($now) { "$LanRuleName is still there (the earlier rule was not removed) - it is checked below on the next run" }
+        $state = if ($now) { "$LanRuleName is still there (the earlier rule was not removed) - it is checked again when this script runs next" }
                  elseif ($lanRule) { "no $LanRuleName exists now (the earlier one was removed), so SSH from the LAN peer is closed until this runs successfully" }
                  else { "no $LanRuleName exists" }
         Stop-Here ("could not write ${LanRuleName}: $err - read back: $state") 3

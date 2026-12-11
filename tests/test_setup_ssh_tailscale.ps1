@@ -267,6 +267,17 @@ foreach ($c in @(@('192.0.2.10', $true), @('100.64.0.20,192.0.2.10', $true), @('
                  @('198.51.100.0/24', $false), @('', $false))) {
     ok ((Test-FromAdmits $c[0] $P) -eq $c[1]) "from=`"$($c[0])`" admits $P : $($c[1])"
 }
+# review round 3: a cache line is not an answer; malformed from= lists admit nobody
+$stale = @((Nb $E 'D0-00-00-00-00-01' 'Stale'), (Nb $W '1C-00-00-00-00-02' 'Probe'), (Nb 'Ethernet 9' 'D0-00-00-00-00-03' 'Delay'))
+ok (@(Get-NeighborLegs $stale -Confirmed).Count -eq 0) 'Stale / Probe / Delay are not confirmed answers'
+ok (@(Get-NeighborLegs $stale).Count -eq 3) '...but they are listed as legs for the warning'
+$conf = @(Get-NeighborLegs @((Nb $E 'D0-00-00-00-00-01' 'Reachable'), (Nb $W '1C-00-00-00-00-02' 'Stale')) -Confirmed)
+ok ($conf.Count -eq 1 -and $conf[0] -eq $E) 'Reachable is a confirmed answer, the Stale leg is not' ($conf -join ',')
+ok (@(Get-NeighborLegs @((Nb $E 'D0-00-00-00-00-01' 'Permanent')) -Confirmed).Count -eq 1) 'a static (Permanent) entry counts'
+foreach ($c in @('192.0.2.10/24', '100.64.0.20,', ',192.0.2.10', '100.64.0.20,,192.0.2.10', '192.0.2.[1]0', '192.0.2.10/33')) {
+    ok (-not (Test-FromAdmits $c $P)) "malformed from=`"$c`" admits nobody (sshd refuses the key)"
+}
+ok (Test-FromAdmits '192.0.2.8/29' $P) 'a CIDR without host bits still admits'
 $r = Get-KeyLines ('from="100.64.0.20,192.0.2.10" ' + $k)
 ok ($r.Keys.Count -eq 1 -and -not $r.Errors.Count) 'from= with the tailnet AND the LAN address accepted'
 $m = @(Merge-KeyLines @($kf) @('from="100.64.0.20,192.0.2.10" ' + $k))
