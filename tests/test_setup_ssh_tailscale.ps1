@@ -347,7 +347,7 @@ $ifIndexOf = @{ 'Ethernet 4' = 3; 'Wi-Fi 2' = 7; 'Ethernet 9' = 11 }
 function Remove-NetNeighbor {
     # like the real one: exact -InterfaceIndex; no -State = every state, Permanent included
     [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
-    param($IPAddress, $InterfaceIndex, $InterfaceAlias, $State)
+    param($IPAddress, $InterfaceIndex, $InterfaceAlias, $State, [switch] $PassThru)
     $states = if ($PSBoundParameters.ContainsKey('State')) { @($State | ForEach-Object { [string] $_ }) } else { @('Unreachable', 'Incomplete', 'Probe', 'Delay', 'Stale', 'Reachable', 'Permanent') }
     $script:log += [pscustomobject] @{ Cmd = 'remove'; IP = [string] $IPAddress; Index = $InterfaceIndex; ByAlias = $PSBoundParameters.ContainsKey('InterfaceAlias'); State = $states
                                        NoPrompt = ($PSBoundParameters.ContainsKey('Confirm') -and -not $PSBoundParameters['Confirm']) }
@@ -356,6 +356,7 @@ function Remove-NetNeighbor {
     $hit = @($script:nb | Where-Object { $ifIndexOf[[string] $_.InterfaceAlias] -eq $InterfaceIndex -and $states -contains [string] $_.State })
     if (-not $hit.Count) { Write-Error -Message 'No matching MSFT_NetNeighbor objects found' -Category ObjectNotFound; return }
     $script:nb = @($script:nb | Where-Object { $hit -notcontains $_ })
+    if ($PassThru) { $hit }
 }
 function Invoke-Native([string] $exe, [string[]] $arguments) {
     $script:log += [pscustomobject] @{ Cmd = 'ping'; Args = ($arguments -join ' ') }
@@ -510,7 +511,7 @@ function Cmds { @($script:log | ForEach-Object { $_.Cmd }) -join ',' }
 
 Reset-Net @((Nb $E $macE 'Stale')) -up $true
 $o = Pre $false $true $false
-ok (-not @($o.Bad).Count -and $o.Flushed -and (Cmds) -eq 'remove,ping') 'elevated setup outside SSH: drops the cached entry, then pings, then accepts' ((@($o.Bad) -join ' | ') + ' / ' + (Cmds))
+ok (-not @($o.Bad).Count -and $o.Dropped -and (Cmds) -eq 'remove,ping') 'elevated setup outside SSH: drops the cached entry, then pings, then accepts' ((@($o.Bad) -join ' | ') + ' / ' + (Cmds))
 ok (@($script:log | Where-Object { $_.Cmd -eq 'remove' })[0].Index -eq 3) '...on the -LanLocal interface (index 3)'
 ok (@($o.Aliases).Count -eq 1 -and $o.Aliases[0] -eq $E -and $o.Peers[0] -eq $P -and $o.Locals[0] -eq $L) '...and returns the peer, the local address and its interface'
 ok (@($o.Warnings | Where-Object { $_ -match 'accepted by -AllowSharedSubnet' }).Count -eq 1) '...with the shared-subnet warning'
@@ -518,14 +519,14 @@ foreach ($c in @(@($true, $true, $false, '-Check, elevated'), @($true, $false, $
                  @($false, $false, $false, 'setup, not elevated'), @($false, $true, $true, 'elevated setup inside SSH'))) {
     Reset-Net @((Nb $E $macE 'Reachable')) -up $true
     $o = Pre $c[0] $c[1] $c[2]
-    ok (-not @($o.Bad).Count -and -not $o.Flushed -and (Cmds) -eq 'ping') "$($c[3]): drops nothing" ((@($o.Bad) -join ' | ') + ' / ' + (Cmds))
+    ok (-not @($o.Bad).Count -and -not $o.Dropped -and (Cmds) -eq 'ping') "$($c[3]): drops nothing" ((@($o.Bad) -join ' | ') + ' / ' + (Cmds))
 }
 Reset-Net @((Nb $E $macE 'Reachable')) -up $false
 $o = Pre $false $true $false
-ok (@($o.Bad | Where-Object { $_ -match 'did not answer ARP' }).Count -eq 1 -and $o.Flushed) 'elevated setup, peer gone: the old Reachable line no longer passes (round 3, D1, through the main path)' (@($o.Bad) -join ' | ')
+ok (@($o.Bad | Where-Object { $_ -match 'did not answer ARP' }).Count -eq 1 -and $o.Dropped) 'elevated setup, peer gone: the old Reachable line no longer passes (round 3, D1, through the main path)' (@($o.Bad) -join ' | ')
 Reset-Net @((Nb $E $macE 'Stale')) -up $true
 $o = Pre $false $true $false -shared $false
-ok (@($o.Bad | Where-Object { $_ -match 'overlaps' }).Count -eq 1 -and (Cmds) -eq '' -and -not $o.Flushed) 'overlap without -AllowSharedSubnet: refused before any flush or ping' ((@($o.Bad) -join ' | ') + ' / ' + (Cmds))
+ok (@($o.Bad | Where-Object { $_ -match 'overlaps' }).Count -eq 1 -and (Cmds) -eq '' -and -not $o.Dropped) 'overlap without -AllowSharedSubnet: refused before any flush or ping' ((@($o.Bad) -join ' | ') + ' / ' + (Cmds))
 Reset-Net @() -up $true
 $o = Pre $false $true $false -peer '198.51.100.7'
 ok (@($o.Bad | Where-Object { $_ -match 'not in the subnet of -LanLocal' }).Count -eq 1 -and (Cmds) -eq '') 'a peer off the -LanLocal subnet: refused, nothing flushed or pinged'
@@ -548,6 +549,123 @@ Reset-Net @() -up $true
 $o = Pre $false $true $false
 ok (-not @($o.Bad).Count -and @($o.Warnings | Where-Object { $_ -match "routes 192.0.2.10 via 'Wi-Fi 2'" }).Count -eq 1) 'Windows routing the peer via the Wi-Fi: reported, not refused' (@($o.Warnings) -join ' | ')
 $script:routeMetricW = 256
+
+# --- review round 6 -> fixes of round 7 --------------------------------------
+# sshd reads an element of 64 bytes or more as text only (addr_pton_cidr's 64-byte buffer)
+$e63 = '192.0.2.0/' + ('0' * 51) + '24'; $e64 = '192.0.2.0/' + ('0' * 52) + '24'
+$h63 = '10.0.0.1/' + ('0' * 53) + '8'; $h64 = '10.0.0.1/' + ('0' * 54) + '8'
+ok ($e63.Length -eq 63 -and $e64.Length -eq 64 -and $h63.Length -eq 63 -and $h64.Length -eq 64) 'boundary strings are 63 and 64 characters'
+ok (Test-FromAdmits $e63 $P) 'a 63-character padded network is still a network: admits'
+ok (-not (Test-FromAdmits $e64 $P)) 'at 64 characters it is plain text: no match'
+ok (Test-FromAdmits "!$e64,$P" $P) '...so negating it refuses nobody (64 counted after the !)'
+ok (-not (Test-FromAdmits "$h63,$P" $P)) 'host bits set at 63 characters void the list'
+ok (Test-FromAdmits "$h64,$P" $P) '...at 64 characters it is text and the list stays valid'
+foreach ($c in @(@('192.0.2.?', $false), @('?.0.2.10', $false), @('192.0.2.10?', $false), @('192.0.2.1??', $false), @('19?.0.2.1?', $true),
+                 @('192.0.2.10,!198.51.100.7', $true), @('fd7a:115c:a1e0::5,192.0.2.10', $true), @('192.0.2.10,192.0.2.0/128', $false),
+                 @('192.0.2.10,192.0.2.0/129', $true), @('fd7a:115c:a1e2::/47,192.0.2.10', $true), @('fd7a:115c:a1e1::/47,192.0.2.10', $false))) {
+    ok ((Test-FromAdmits $c[0] $P) -eq $c[1]) "from=`"$($c[0])`" admits $P : $($c[1])"
+}
+foreach ($c in @(@('192.0.2.1?', $true), @('192.0.2.1', $false), @('*', $true), @('192.0.2.10*', $true), @('1*0', $true), @('1*9', $false),
+                 @('*.2.10', $true), @('192.0.2.[1]0', $false), @('192.0.2.1`0', $false))) {
+    ok ((Test-SshdWildcard $P $c[0]) -eq $c[1]) "wildcard '$($c[0])' on $P : $($c[1])"
+}
+ok (Test-SshdWildcard 'Host-A' 'host-?') 'wildcards compare case-insensitively (sshd lowercases host names)'
+$sw = [Diagnostics.Stopwatch]::StartNew(); $res = Test-FromAdmits (('*' * 25) + '5') $P; $sw.Stop()
+ok (-not $res -and $sw.Elapsed.TotalSeconds -lt 3) 'a run of * does not backtrack for hours (it is one *)' ("{0:0.00} s" -f $sw.Elapsed.TotalSeconds)
+$threw = $false; try { $null = Test-SshdWildcard $P (('*' * 25) + '5') } catch { $threw = $true }
+ok (-not $threw) '...because the run is collapsed, not because the 1 s limit cut it off'
+$sw = [Diagnostics.Stopwatch]::StartNew(); $res = Test-FromAdmits (('*?' * 30) + '5') $P; $sw.Stop()
+ok (-not $res -and $sw.Elapsed.TotalSeconds -lt 3) '...nor does a long *?*? pattern (1 s regex limit, then "not known")' ("{0:0.00} s" -f $sw.Elapsed.TotalSeconds)
+# non-ASCII digits: no throw anywhere an address is read
+$thaiIp = "192.0.2.1$thaiOne"
+foreach ($c in @(@('ConvertTo-IPv4Number', { $null -eq (ConvertTo-IPv4Number $thaiIp) }), @('Test-CanonicalIPv4', { -not (Test-CanonicalIPv4 $thaiIp) }),
+                 @('Get-PrefixLength', { $null -eq (Get-PrefixLength $thaiOne) }), @('Test-InRange', { -not (Test-InRange $thaiIp '192.0.2.0/24') }),
+                 @('Get-LanPeerProblems', { @(Get-LanPeerProblems @($thaiIp) $TR).Count -eq 1 }), @('Get-SingleHostIPv4', { $null -eq (Get-SingleHostIPv4 $thaiIp) }))) {
+    $threw = $false; $good = $false
+    try { $good = [bool] (& $c[1]) } catch { $threw = $true }
+    ok ($good -and -not $threw) "$($c[0]) on a Thai digit: refused, no exception" $(if ($threw) { 'threw' })
+}
+
+# staging reads lines as sshd and ssh-keygen do (review round 6)
+$nbsp = [string] [char] 0xA0
+ok (@((Get-KeyLines ($nbsp + '# ' + $k)).Errors).Count -eq 1 -and @((Get-KeyLines ($nbsp + '# ' + $k)).Keys).Count -eq 0) 'a no-break space before # is refused, not taken as a comment'
+ok (@((Get-KeyLines ('from="192.0.2.10"' + $nbsp + $k)).Errors).Count -eq 1) 'a no-break space as a separator is refused'
+ok (@((Get-KeyLines ($nbsp + '# ' + $k)).Errors)[0] -match 'printable ASCII') '...with a message that says why'
+ok (@((Get-KeyLines ("from=`"192.0.2.10`"`t" + $k)).Keys).Count -eq 1) 'a tab separator is fine (sshd accepts it)'
+ok (@((Get-KeyLines ("  # a note`r`n`t" + $k + "  `r`n")).Keys).Count -eq 1) 'indented comments and trailing spaces are fine'
+$fpK = 'SHA256:kmYcvdi2GkPeWxB6XLjrZB8JHsy2Hm8luHMFp9GMvqk'      # what ssh-keygen -lf prints for $k
+ok ((Get-KeyFingerprint $k) -ceq $fpK -and (Get-KeyFingerprint $kf) -ceq $fpK) 'fingerprint computed as ssh-keygen prints it (with or without from=)' (Get-KeyFingerprint $k)
+ok ((Test-StagedKeysRead @($k) "256 $fpK user@example-a (ED25519)") -eq '') 'ssh-keygen read the same key: accepted'
+ok ((Test-StagedKeysRead @($kf, $g) ("256 $fpK user@example-a (ED25519)`r`n256 " + (Get-KeyFingerprint $g) + ' admin@example-b (ED25519)')) -eq '') 'two keys, both read: accepted'
+ok ((Test-StagedKeysRead @($k) '256 SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA old-x (ED25519)') -match 'ssh-keygen read') 'one line each but different keys (the cancel-out): refused'
+ok ((Test-StagedKeysRead @($k, $g) "256 $fpK user@example-a (ED25519)") -ne '') 'ssh-keygen read one of two key lines: refused'
+ok ((Test-StagedKeysRead @() "256 $fpK user@example-a (ED25519)") -ne '') 'ssh-keygen read a key this script did not: refused'
+ok ((Test-StagedKeysRead @('ssh-ed25519 AAAA%%%% x') '') -match 'base64') 'a key line that is not base64: refused, no exception'
+
+# the preflight, round 6 findings
+$script:addrList = @((Addr $L $E 3 24), (Addr $WL $W 7 24), (Addr '100.64.0.10' 'Tailscale' 9 32), (Addr '127.0.0.1' 'Loopback Pseudo-Interface 1' 1 8))
+function Get-NetIPAddress { [CmdletBinding()] param($AddressFamily) $script:addrList }
+$defaultAddrs = $script:addrList
+Reset-Net @((Nb $E $macE 'Stale')) -up $true
+$o = Pre $false $true $false
+ok (@($o.Warnings).Count -eq 1 -and $o.Dropped) 'a clean run: the shared-subnet warning only, and the entry was dropped' (@($o.Warnings) -join ' | ')
+Reset-Net @() -up $true
+$o = Pre $false $true $false
+ok (-not @($o.Bad).Count -and -not $o.Dropped) 'nothing cached: nothing dropped (the refusal header must not claim it)'
+Reset-Net @((Nb $E $macE 'Reachable')) -removeMode 'error'
+$o = Pre $false $true $false
+ok (@($o.Bad | Where-Object { $_ -match "could not drop the cached ARP entry for 192.0.2.10 on 'Ethernet 4' \(" }).Count -eq 1 -and -not $o.Dropped) 'a failed flush: refused, and not reported as dropped' (@($o.Bad) -join ' | ')
+$script:addrList = @($defaultAddrs[1], $defaultAddrs[0]) + @($defaultAddrs[2..3])     # Windows lists the Wi-Fi first
+Reset-Net @((Nb $E $macE 'Stale')) -up $true
+$o = Pre $false $true $false
+ok (-not @($o.Bad).Count -and @($script:log | Where-Object { $_.Cmd -eq 'remove' })[0].Index -eq 3) 'Wi-Fi listed first: the flush still targets the -LanLocal interface (index 3)'
+$script:addrList = $defaultAddrs
+Reset-Net @((Nb $E $macE 'Reachable')) -up $true -leg $E
+$o = Pre $false $true $false -local $WL
+ok (@($script:log | Where-Object { $_.Cmd -eq 'remove' })[0].Index -eq 7 -and @($o.Bad | Where-Object { $_ -match "did not answer ARP on 'Wi-Fi 2'" -and $_ -match "the peer is on 'Ethernet 4'" }).Count -eq 1) 'the owner''s .102 mistake: flush on the Wi-Fi (index 7), two-cause refusal naming both legs' (@($o.Bad) -join ' | ')
+$script:addrList = @((Addr $L $E 3 24), (Addr '198.51.100.30' $W 7 24)) + @($defaultAddrs[2..3])   # the link has a subnet of its own
+Reset-Net @() -up $true
+$o = Pre $false $true $false -shared $false
+ok (-not @($o.Bad).Count -and -not @($o.Warnings | Where-Object { $_ -match 'overlap' }).Count) 'a subnet of its own: no -AllowSharedSubnet needed, no overlap warning' ((@($o.Bad) + @($o.Warnings)) -join ' | ')
+$script:addrList = $defaultAddrs + @((Addr $L 'vEthernet (lab)' 12 24))                         # the same address on two interfaces
+Reset-Net @() -up $true
+$o = Pre $false $true $false
+ok (@($o.Bad | Where-Object { $_ -match 'is held by 2 interfaces' }).Count -eq 1 -and (Cmds) -eq '') '-LanLocal held by two interfaces: refused before any flush or ping' (@($o.Bad) -join ' | ')
+$script:addrList = $defaultAddrs
+Reset-Net @() -up $true
+foreach ($c in @(@('192.0.2.010', 'plain|canonical|dotted'), @($WL, 'own address'))) {
+    Reset-Net @() -up $true
+    $o = Pre $false $true $false -peer $c[0]
+    ok (@($o.Bad | Where-Object { $_ -match $c[1] }).Count -ge 1 -and (Cmds) -eq '') "-LanPeer '$($c[0])': refused before any flush or ping" (@($o.Bad) -join ' | ')
+}
+$o = Invoke-LanPreflight '' $L $true $TR $false $true $false 6 0
+ok (@($o.Bad | Where-Object { $_ -match 'go together' }).Count -eq 1) '-LanLocal without -LanPeer: refused'
+Reset-Net @() -up $true
+$o = Pre $false $true $false -peer "$P,192.0.2.11"
+ok (-not @($o.Bad).Count -and (Cmds) -eq 'remove,ping,remove,ping') 'two peers: each gets its own flush and ping' ((@($o.Bad) -join ' | ') + ' / ' + (Cmds))
+# D2 wording pinned to the right interfaces in the explanation as well (round 6 nit)
+Reset-Net @((Nb $W $macW 'Reachable')) -up $false -leg $E
+$res = Leg -Flush
+ok ($res.Problem -match "\(the peer is on 'Wi-Fi 2'\)" -and $res.Problem -match "another device on 'Wi-Fi 2' holds") 'mirror case: the explanation names the other leg in both places' $res.Problem
+# D4: a hand-made rule without a record is NOT EXACTLY, not OPEN (round 6 nit)
+$v = Verdict (FwRule $LanRuleName @($P) @($L) @($E) '') @{ Peers = @(); Locals = @(); Aliases = @() }
+ok (-not $v.Ok -and (LanLine $v) -match '-> NOT EXACTLY THE LAN PEER \(no record') 'no record in the description: NOT EXACTLY, not ready' (LanLine $v)
+
+# the main section itself: how it calls the preflight, and what it refuses first (parsed, not run)
+$scriptAst = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path (Join-Path $here '..\scripts\setup_ssh_tailscale.ps1')).Path, [ref] $null, [ref] $null)
+$calls = @($scriptAst.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Invoke-LanPreflight' }, $true))
+ok ($calls.Count -eq 1) 'the main section calls Invoke-LanPreflight exactly once'
+function ArgOf([string] $name) {
+    $els = $calls[0].CommandElements
+    for ($i = 0; $i -lt $els.Count - 1; $i++) { if ($els[$i] -is [Management.Automation.Language.CommandParameterAst] -and $els[$i].ParameterName -eq $name) { return $els[$i + 1].Extent.Text } }
+    return $null
+}
+ok ((ArgOf 'Check') -eq '([bool] $Check)' -and (ArgOf 'Elevated') -eq '([bool] $elevated)' -and (ArgOf 'InSsh') -eq '([bool] ($env:SSH_CONNECTION -or $env:SSH_CLIENT))') '...passing -Check, -Elevated and -InSsh by name from the real values' ("$(ArgOf 'Check') | $(ArgOf 'Elevated') | $(ArgOf 'InSsh')")
+ok ((ArgOf 'LanPeer') -eq '$LanPeer' -and (ArgOf 'LanLocal') -eq '$LanLocal' -and (ArgOf 'AllowSharedSubnet') -eq '([bool] $AllowSharedSubnet)' -and (ArgOf 'TailnetRange') -eq '$TailnetRange') '...and the LAN switches unchanged'
+$src = $scriptAst.Extent.Text
+$at = $calls[0].Extent.StartOffset
+ok ($src.IndexOf("Write-Host 'NOT ELEVATED - nothing was changed.'") -lt $at -and $src.IndexOf("Write-Host 'This is an SSH session - nothing was changed.") -lt $at) 'an unelevated or in-SSH setup is refused before the preflight pings and waits'
+ok ($src -match [regex]::Escape("if (`$pre.Dropped) { Write-Host 'REFUSED - no setting was changed")) 'the refusal header claims a dropped entry only from Dropped'
 
 Write-Host ''
 Write-Host ("{0} checks, {1} failure(s)" -f $script:count, $script:fails)
