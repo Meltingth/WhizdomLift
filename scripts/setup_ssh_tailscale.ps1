@@ -60,9 +60,12 @@
     those peer addresses only, to those local addresses only, bound to the interface(s) holding
     them, edge traversal blocked, with what was asked for recorded in its description. It is
     removed and re-created on every run; if it then does not read back as exactly that, it is
-    removed again (fail closed). Refused before any change: addresses that are not plain dotted
-    decimal, more than one -LanLocal, a peer that does not answer ARP on the -LanLocal interface
-    (one ping from -LanLocal fills the neighbour cache first), and - unless -AllowSharedSubnet -
+    removed again (fail closed). Refused before any setting is changed: addresses that are not
+    plain dotted decimal, more than one -LanLocal, a peer that does not answer ARP on the -LanLocal
+    interface now (one ping from -LanLocal, then up to 10 s for a confirmed entry; the setup first
+    drops the peer's cached dynamic entry on that interface so an old cache line cannot pass; a static
+    entry is never dropped and counts as an answer - it is the owner's own pin - and -Check drops
+    nothing), and - unless -AllowSharedSubnet -
     a -LanLocal whose subnet overlaps another interface's (here the building Wi-Fi and the
     Ethernet link reuse one /24, so no check can tell them apart for certain). Which interface
     Windows routes the peer through is reported, not used to decide: it follows metrics, and
@@ -150,14 +153,16 @@ $Expected = [ordered]@{
     'permitemptypasswords'   = 'no'
     'allowtcpforwarding'     = 'no'
 }
-# One public key per line: optional from="..." (no spaces), key type, base64, optional comment.
-$KeyPattern = '^(?:from="[^"\s]+"\s+)?(?:ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa)\s+[A-Za-z0-9+/]+={0,3}(?:\s+[ -~]*)?$'
+# One public key per line: optional from="..." (no spaces, no backslash - sshd reads \" as an escaped quote
+# and throws the whole line away, review round 5), key type, base64, optional comment.
+# Separators are space or tab only, as sshd and ssh-keygen read them (.NET \s would also take a no-break space).
+$KeyPattern = '^(?:from="[^"\s\\]+"[ \t]+)?(?:ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa)[ \t]+[A-Za-z0-9+/]+={0,3}(?:[ \t]+[ -~]*)?$'
 $PowerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $LanRuleName = 'WhizdomLift-SSH-In-LAN'      # the only rule the firewall check accepts for a LAN peer
 
 # ------------------------------------------------------------------ pure helpers (tests dot-source this file)
 function ConvertTo-IPv4Number([string] $ip) {
-    if ($ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { return $null }
+    if ($ip -notmatch '^[0-9]{1,3}(\.[0-9]{1,3}){3}$') { return $null }
     $parts = $ip.Split('.') | ForEach-Object { [int] $_ }
     if (@($parts | Where-Object { $_ -gt 255 }).Count) { return $null }
     return ([long] $parts[0] * 16777216) + ([long] $parts[1] * 65536) + ([long] $parts[2] * 256) + [long] $parts[3]
@@ -165,7 +170,7 @@ function ConvertTo-IPv4Number([string] $ip) {
 
 function Get-PrefixLength([string] $mask) {
     # '10' or '255.192.0.0' -> 10; $null when it is not a valid, contiguous mask.
-    if ($mask -match '^\d{1,2}$') { if ([int] $mask -le 32) { return [int] $mask } else { return $null } }
+    if ($mask -match '^[0-9]{1,2}$') { if ([int] $mask -le 32) { return [int] $mask } else { return $null } }
     $n = ConvertTo-IPv4Number $mask
     if ($null -eq $n) { return $null }
     for ($p = 0; $p -le 32; $p++) {
@@ -186,12 +191,12 @@ function Test-InRange([string] $entry, [string] $range) {
     $lo = $rbase - ($rbase % $size)
     $hi = $lo + $size - 1
     $e = $entry.Trim()
-    if ($e -match '^([\d.]+)-([\d.]+)$') {
+    if ($e -match '^([0-9.]+)-([0-9.]+)$') {
         $a = ConvertTo-IPv4Number $Matches[1]; $b = ConvertTo-IPv4Number $Matches[2]
         if ($null -eq $a -or $null -eq $b -or $a -gt $b) { return $false }
         return ($a -ge $lo -and $b -le $hi)
     }
-    if ($e -match '^([\d.]+)/([\d.]+)$') {
+    if ($e -match '^([0-9.]+)/([0-9.]+)$') {
         $base = ConvertTo-IPv4Number $Matches[1]; $p = Get-PrefixLength $Matches[2]
         if ($null -eq $base -or $null -eq $p -or $p -lt $rpre) { return $false }
         return ($base -ge $lo -and $base -le $hi)
@@ -217,7 +222,7 @@ function Test-InTailnet6([string] $entry) {
     $e = $entry.Trim()
     if ($e -notmatch ':') { return $false }
     if ($e -match '^([0-9A-Fa-f:]+)-([0-9A-Fa-f:]+)$') { return ((& $in6 $Matches[1]) -and (& $in6 $Matches[2])) }
-    if ($e -match '^([0-9A-Fa-f:]+)/(\d{1,3})$') { return ([int] $Matches[2] -ge 48 -and [int] $Matches[2] -le 128 -and (& $in6 $Matches[1])) }
+    if ($e -match '^([0-9A-Fa-f:]+)/([0-9]{1,3})$') { return ([int] $Matches[2] -ge 48 -and [int] $Matches[2] -le 128 -and (& $in6 $Matches[1])) }
     return (& $in6 $e)
 }
 
@@ -235,8 +240,8 @@ function Test-PortCovers22($localPorts) {
     foreach ($p in @($localPorts)) {
         $s = [string] $p
         if ($s -eq 'Any') { return $true }
-        if ($s -match '^\d+$' -and [int] $s -eq 22) { return $true }
-        if ($s -match '^(\d+)-(\d+)$' -and [int] $Matches[1] -le 22 -and [int] $Matches[2] -ge 22) { return $true }
+        if ($s -match '^[0-9]+$' -and [int] $s -eq 22) { return $true }
+        if ($s -match '^([0-9]+)-([0-9]+)$' -and [int] $Matches[1] -le 22 -and [int] $Matches[2] -ge 22) { return $true }
     }
     return $false
 }
@@ -301,7 +306,7 @@ function Select-RouteInterface([string] $ip, $routes) {
     $best = $null; $bestLen = -1; $bestMetric = [long]::MaxValue; $tie = $false
     foreach ($r in @($routes)) {
         $prefix = [string] $r.DestinationPrefix
-        if ($prefix -notmatch '^[\d.]+/\d{1,2}$') { continue }
+        if ($prefix -notmatch '^[0-9.]+/[0-9]{1,2}$') { continue }
         try { $covers = Test-InRange $ip $prefix } catch { continue }
         if (-not $covers) { continue }
         $len = [int] $prefix.Split('/')[1]; $m = [long] $r.Metric; $alias = [string] $r.InterfaceAlias
@@ -343,28 +348,95 @@ function Test-PrefixOverlap([string] $a, [string] $b) {
     return ($loA -le ($loB + $sb - 1) -and $loB -le ($loA + $sa - 1))
 }
 
-function Get-NeighborLegs($neighbors) {
+function Get-NeighborLegs($neighbors, [switch] $Confirmed) {
     # Interfaces on which an address resolved to a real link-layer address (Get-NetNeighbor objects).
-    $resolved = @('Reachable', 'Stale', 'Delay', 'Probe', 'Permanent')
+    # -Confirmed: only entries the peer has answered for just now (Reachable) or static ones - a Stale,
+    # Delay or Probe entry is an old cache line, not an answer (review round 3).
+    $resolved = if ($Confirmed) { @('Reachable', 'Permanent') } else { @('Reachable', 'Stale', 'Delay', 'Probe', 'Permanent') }
     return @(@($neighbors) | Where-Object { $resolved -contains [string] $_.State -and
              @('', '00-00-00-00-00-00', 'FF-FF-FF-FF-FF-FF') -notcontains [string] $_.LinkLayerAddress } |
              ForEach-Object { [string] $_.InterfaceAlias } | Sort-Object -Unique)
 }
 
-function Test-FromAdmits([string] $patterns, [string] $ip) {
-    # sshd from="pattern-list" for one IPv4 client: a negated match (!x) refuses, otherwise any
-    # match admits. Patterns: address, CIDR, or * ? wildcards.
-    $hit = $false
-    foreach ($raw in ([string] $patterns).Split(',')) {
-        $pat = $raw.Trim(); $neg = $pat.StartsWith('!'); if ($neg) { $pat = $pat.Substring(1) }
-        if ($pat -eq '') { continue }
-        $m = $false
-        if ($pat -match '^[\d.]+/\d{1,2}$') { try { $m = Test-InRange $ip $pat } catch { $m = $false } }
-        else { $m = $ip -like $pat }
-        if ($m -and $neg) { return $false }
-        if ($m) { $hit = $true }
+function Test-SshdWildcard([string] $text, [string] $pattern) {
+    # OpenSSH match_pattern: '*' = any run of characters, '?' = one character, everything else literal
+    # ('[', ']' and '`' too - PowerShell's -like would read those as wildcard syntax).
+    # Get-FromElement never passes a run of '*' (7.7 and 9.5 read it differently - review round 8), so every
+    # '.*' here is followed by a fixed character. The time limit is a backstop: a timeout throws, and
+    # Test-FromAdmits then answers "not known".
+    $rx = '^' + (([regex]::Escape($pattern)) -replace '\\\*', '.*' -replace '\\\?', '.') + '$'
+    return [regex]::IsMatch($text, $rx, [Text.RegularExpressions.RegexOptions]::IgnoreCase, [TimeSpan]::FromSeconds(1))
+}
+
+function Get-FromElement([string] $pat) {
+    # One element of a from= list (without its '!'), as sshd reads it - but only in the forms this script
+    # can model exactly on both OpenSSH 7.7 (this Gateway) and 9.5:
+    #   invalid  - sshd rejects the WHOLE list (empty element; IPv4 mask 33-128; host bits set, IPv4 or IPv6)
+    #   addr4    - a plain dotted-decimal address
+    #   net4     - a plain dotted-decimal network (Range = 'a.b.c.d/n')
+    #   wild     - a wildcard made of digits, dots, * and ? (never parses as an address)
+    #   nomatch  - valid, but never matches an IPv4 client (IPv6, mask over 128, a mask that is not a number)
+    #   unknown  - anything else: Windows getaddrinfo reads short/hex/octal forms ('192.0.2', '0xc0.0.2.10',
+    #              '192.0.2.010') as addresses, 7.7 reads a signed mask ('/+24') where 9.5 does not, and names,
+    #              backslashes or non-ASCII digits are outside what is modelled (review round 5)
+    if ($pat -eq '') { return @{ Kind = 'invalid' } }
+    # sshd copies an element into a 64-byte buffer first; 64 bytes or more is never an address or a network,
+    # only text - and text holding a '/' never equals an address (review round 6). Every modelled form is
+    # ASCII, so .Length is the byte count; anything else is 'unknown' below anyway.
+    if ($pat.Length -ge 64 -and $pat.Contains('/')) { return @{ Kind = 'nomatch' } }
+    $slash = $pat.IndexOf('/')
+    $addr = if ($slash -ge 0) { $pat.Substring(0, $slash) } else { $pat }
+    $isV4 = Test-CanonicalIPv4 $addr
+    $a6 = $null
+    $isV6 = ($addr -match '^[0-9A-Fa-f:.]+$') -and $addr.Contains(':') -and [Net.IPAddress]::TryParse($addr, [ref] $a6) -and $a6.AddressFamily -eq 'InterNetworkV6'
+    # A run of '*' is not modelled: 7.7's match_pattern skips one '*' and never lets '**' match the empty end
+    # of the address, 9.5 skips the whole run (review round 8) - so the two versions answer differently.
+    $isWild = ($addr -match '^[0-9.*?]+$') -and ($addr -match '[*?]') -and ($addr -notmatch '\*\*')
+    if (-not ($isV4 -or $isV6 -or $isWild)) { return @{ Kind = 'unknown' } }
+    if ($slash -lt 0) {
+        if ($isV4) { return @{ Kind = 'addr4'; Addr = $addr } }
+        if ($isV6) { return @{ Kind = 'nomatch' } }
+        return @{ Kind = 'wild'; Pattern = $pat }
     }
-    return $hit
+    if ($isWild) { return @{ Kind = 'nomatch' } }                  # text with a '/': never equals an address
+    $mask = $pat.Substring($slash + 1)
+    if ($mask -match '^[+-]') { return @{ Kind = 'unknown' } }    # strtoul in 7.7 takes the sign, 9.5 refuses it
+    if ($mask -notmatch '^[0-9]+$') { return @{ Kind = 'nomatch' } }   # not a number: plain text in every version
+    $digits = $mask.TrimStart('0')
+    $len = if ($digits.Length -gt 3) { 999 } elseif ($digits -eq '') { 0 } else { [int] $digits }
+    if ($len -gt 128) { return @{ Kind = 'nomatch' } }            # sshd falls back to a text match
+    if ($isV4) {
+        $n = ConvertTo-IPv4Number $addr
+        if ($len -gt 32 -or ($n % [long] [math]::Pow(2, 32 - $len)) -ne 0) { return @{ Kind = 'invalid' } }
+        return @{ Kind = 'net4'; Range = ('{0}/{1}' -f $addr, $len) }
+    }
+    $b = $a6.GetAddressBytes()
+    for ($i = $len; $i -lt 128; $i++) { if ($b[[math]::Floor($i / 8)] -band (1 -shl (7 - ($i % 8)))) { return @{ Kind = 'invalid' } } }
+    return @{ Kind = 'nomatch' }                                  # a valid IPv6 network: never an IPv4 client
+}
+
+function Test-FromAdmits([string] $patterns, [string] $ip) {
+    # Is sshd KNOWN to accept a key with from="$patterns" from the IPv4 client $ip? (OpenSSH match.c
+    # match_host_and_ip + addrmatch.c addr_match_list, UseDNS no.) Elements are split on ',' and not
+    # trimmed; a leading '!' negates and a negated match refuses; an invalid element refuses the key from
+    # every address. When any element is outside what Get-FromElement models, the answer is $false: the
+    # only thing that depends on it is the summary's WARNING, and "not known to accept" is the safe side.
+    try {
+        $hit = $false; $unknown = $false
+        foreach ($el in ([string] $patterns).Split(',')) {
+            $neg = $el.StartsWith('!'); $pat = if ($neg) { $el.Substring(1) } else { $el }
+            $e = Get-FromElement $pat
+            if ($e.Kind -eq 'invalid') { return $false }
+            if ($e.Kind -eq 'unknown') { $unknown = $true; continue }
+            $m = $false
+            if ($e.Kind -eq 'addr4') { $m = ($e.Addr -eq $ip) }
+            elseif ($e.Kind -eq 'net4') { $m = Test-InRange $ip $e.Range }
+            elseif ($e.Kind -eq 'wild') { $m = Test-SshdWildcard $ip $e.Pattern }
+            if ($m -and $neg) { return $false }
+            if ($m) { $hit = $true }
+        }
+        return ($hit -and -not $unknown)
+    } catch { return $false }
 }
 
 function Get-LanRuleProblem($remote, $local, $lan) {
@@ -427,12 +499,19 @@ function Get-UntrustedInterfaces($interfaces) {
 function Get-KeyLines([string] $text) {
     # -> @{ Keys = lines that are clean public keys; Errors = why the others are not }
     $keys = @(); $errors = @()
-    if ($text -match 'PRIVATE KEY') {
+    if ($text -cmatch '(?m)^[ \t]*-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----') {    # the armour, not a comment saying 'private key'
         return @{ Keys = @(); Errors = @('this is a PRIVATE key - stage only the .pub file, never the private key') }
     }
     foreach ($raw in ($text -split "\r?\n")) {
-        $l = $raw.Trim()
+        # sshd and ssh-keygen skip only space and tab, and a line whose first other character is '#'.
+        # .NET Trim() also strips a no-break space, so "NBSP#..." would be a comment here and a key line
+        # to them (review round 6) - such characters are refused instead.
+        $l = $raw.Trim(" `t`r".ToCharArray())
         if ($l -eq '' -or $l.StartsWith('#')) { continue }
+        if ($l -match '[^\t\x20-\x7E]') {
+            $errors += "a key line may hold only printable ASCII (a no-break space or similar reads differently to sshd): $(($l -replace '[^\x20-\x7E]', '?').Substring(0, [math]::Min(48, $l.Length)))"
+            continue
+        }
         if ($l -cmatch $KeyPattern) { $keys += $l }
         else {
             $show = if ($l.Length -gt 48) { $l.Substring(0, 48) + '...' } else { $l }
@@ -443,8 +522,26 @@ function Get-KeyLines([string] $text) {
 }
 
 function Get-KeyBlob([string] $line) {
-    $bare = $line -replace '^from="[^"]*"\s+', ''
-    return ($bare -split '\s+')[1]
+    $bare = $line -replace '^from="[^"]*"[ \t]+', ''
+    return ($bare -split '[ \t]+')[1]
+}
+
+function Get-KeyFingerprint([string] $line) {
+    # 'SHA256:...' exactly as ssh-keygen -lf prints it: base64 of SHA-256 over the key blob, no padding.
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return 'SHA256:' + [Convert]::ToBase64String($sha.ComputeHash([Convert]::FromBase64String((Get-KeyBlob $line)))).TrimEnd('=') }
+    finally { $sha.Dispose() }
+}
+
+function Test-StagedKeysRead($keys, [string] $keygenOut) {
+    # '' when ssh-keygen -lf read exactly the keys this script accepted from a staged file, else why not.
+    # Counting is not enough: ssh-keygen exits 0 when ONE line is good and skips the rest, so a line it
+    # cannot read and one this script skipped would cancel out (review round 6).
+    try { $want = @(@($keys) | ForEach-Object { Get-KeyFingerprint $_ } | Sort-Object) }
+    catch { return 'a key line does not decode as base64' }
+    $got = @([regex]::Matches($keygenOut, 'SHA256:[A-Za-z0-9+/]+') | ForEach-Object { $_.Value } | Sort-Object)
+    if (($want -join ' ') -ceq ($got -join ' ')) { return '' }
+    return ('ssh-keygen read {0}, this script read {1}' -f $(if ($got.Count) { $got -join ', ' } else { 'nothing' }), $(if ($want.Count) { $want -join ', ' } else { 'nothing' }))
 }
 
 function Merge-KeyLines($existing, $staged) {
@@ -470,25 +567,8 @@ function Test-ManagedBlockFirst([string] $text) {
     return ($first -eq $BlockBegin)
 }
 
-if ($MyInvocation.InvocationName -eq '.') { return }    # dot-sourced by the tests: helpers only
-
-# ------------------------------------------------------------------ main
-$ErrorActionPreference = 'Stop'
-$root    = Split-Path -Parent $PSScriptRoot     # read in the body: empty in a 5.1 param default
-if (-not $KeysFrom) { $KeysFrom = Join-Path $env:USERPROFILE '.ssh\peers' }
-$sshDir  = Join-Path $env:ProgramData 'ssh'
-$cfgPath = Join-Path $sshDir 'sshd_config'
-$akPath  = Join-Path $sshDir 'administrators_authorized_keys'
-$bin     = Join-Path $env:SystemRoot 'System32\OpenSSH'
-$sshdExe = Join-Path $bin 'sshd.exe'
-$keygen  = Join-Path $bin 'ssh-keygen.exe'
-$ruleName = 'OpenSSH-Server-In-TCP'
-$inv     = [Globalization.CultureInfo]::InvariantCulture   # this account's culture writes Buddhist years
-$stamp   = (Get-Date).ToString('yyyyMMdd_HHmmss', $inv)
-$script:transcribing = $false
-
-function Step([string] $msg) { Write-Host ''; Write-Host "== $msg" }
-
+# ------------------------------------------------------------------ system helpers (tests replace the
+# cmdlets they call with their own functions of the same name)
 function Invoke-Native([string] $exe, [string[]] $arguments) {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
@@ -500,12 +580,145 @@ function Invoke-Native([string] $exe, [string[]] $arguments) {
     } finally { $ErrorActionPreference = $prev }
 }
 
-function Stop-Here([string] $msg, [int] $code) {
-    Write-Host ''
-    Write-Host "FAIL: $msg"
-    Write-Host 'Nothing after this point was done.'
-    if ($script:transcribing) { Stop-Transcript | Out-Null }
-    exit $code
+# Every neighbour state except Permanent: a static entry is the owner's own pin - never removed, and it counts.
+$NeighborFlushStates = @('Unreachable', 'Incomplete', 'Probe', 'Delay', 'Stale', 'Reachable')
+
+function Test-FlushNeighbor([bool] $check, [bool] $elevated, [bool] $inSsh) {
+    # Only the setup proper drops a cache entry: -Check changes nothing, and a setup run inside an SSH
+    # session is refused (main does that before the preflight; this guard stays for any other caller).
+    return ((-not $check) -and $elevated -and (-not $inSsh))
+}
+
+function Confirm-LanLeg([string] $PeerIp, [string] $Alias, [uint32] $IfIndex, [string] $LocalIp, [switch] $Flush, [int] $Polls = 20, [int] $WaitMs = 500) {
+    # Does the peer answer ARP on the -LanLocal interface NOW? @{ Problem = '' or why not; Legs = every
+    # interface on which the address resolves, confirmed or not }. An old cache line proves nothing, so
+    # with -Flush the cached dynamic entry on that interface is dropped first and the ping forces a fresh
+    # ARP; without it (-Check) the cache must confirm within the wait (review round 3). The flush selects the
+    # interface by index: -InterfaceAlias is a wildcard there ('Ethernet [4]' would miss itself and hit
+    # 'Ethernet 4' - review round 5). A static (Permanent) entry is the owner's pin: kept, and it counts.
+    $dropped = $false
+    if ($Flush) {
+        $rmErr = $null; $removed = @()
+        try {
+            $removed = @(Remove-NetNeighbor -IPAddress $PeerIp -InterfaceIndex $IfIndex -State $NeighborFlushStates -Confirm:$false -PassThru -ErrorAction SilentlyContinue -ErrorVariable rmErr)
+        } catch { $rmErr = @($_) }
+        # No dynamic entry to drop is fine (ObjectNotFound); anything else means the cache was not cleared.
+        $real = @(@($rmErr) | Where-Object { $_ -and [string] $_.CategoryInfo.Category -ne 'ObjectNotFound' })
+        if ($real.Count) {
+            return @{ Problem = "could not drop the cached ARP entry for $PeerIp on '$Alias' ($($real[0].Exception.Message)) - an old cache line could then pass for an answer"; Legs = @(); Dropped = $false }
+        }
+        $dropped = [bool] @($removed | Where-Object { $_ }).Count
+    }
+    $null = Invoke-Native 'ping.exe' @('-n', '1', '-w', '1000', '-S', $LocalIp, $PeerIp)
+    $confirmed = @()
+    for ($t = 0; $t -lt $Polls; $t++) {
+        $confirmed = @(Get-NeighborLegs @(Get-NetNeighbor -IPAddress $PeerIp -AddressFamily IPv4 -ErrorAction SilentlyContinue) -Confirmed)
+        if ($confirmed -contains $Alias) { break }
+        Start-Sleep -Milliseconds $WaitMs
+    }
+    $legs = @(Get-NeighborLegs @(Get-NetNeighbor -IPAddress $PeerIp -AddressFamily IPv4 -ErrorAction SilentlyContinue))
+    if ($confirmed -contains $Alias) { return @{ Problem = ''; Legs = $legs; Dropped = $dropped } }
+    $within = '{0:0.#} s' -f ($Polls * $WaitMs / 1000)
+    $elsewhere = @($legs | Where-Object { $_ -ne $Alias })
+    if ($elsewhere.Count) {
+        # Either -LanLocal names the wrong interface, or the link is down and a stranger on the other
+        # network holds the peer's address - the same thing from here (review round 4). Only the cable decides.
+        $other = $elsewhere -join ','
+        $problem = "-LanPeer $PeerIp did not answer ARP on '$Alias' (from $LocalIp) within $within, but the address resolves on '$other'. " +
+                   "From here two causes look the same: -LanLocal is not this machine's address on the cable to the peer (the peer is on '$other'), " +
+                   "or the peer's link on '$Alias' is down and another device on '$other' holds $PeerIp (that network reuses the subnet). " +
+                   "Look at which interface the peer's cable is plugged into: if it is '$other', run again with that interface's address as -LanLocal; " +
+                   "if it is '$Alias', wait for the link - do not switch -LanLocal to make this pass: the rule would then admit whoever holds $PeerIp on '$other'"
+    } else {
+        $problem = "-LanPeer $PeerIp did not answer ARP on '$Alias' (from $LocalIp) within ${within}: is the cable in and the peer switched on, and is -LanLocal " +
+                   "this machine's address on the cable to the peer? If it is and the link is down, wait - do not switch to another address to make this pass"
+    }
+    return @{ Problem = $problem; Legs = $legs; Dropped = $dropped }
+}
+
+function Invoke-LanPreflight([string] $LanPeer, [string] $LanLocal, [bool] $AllowSharedSubnet, [string] $TailnetRange,
+                             [bool] $Check, [bool] $Elevated, [bool] $InSsh, [int] $Polls = 20, [int] $WaitMs = 500) {
+    # The -LanPeer / -LanLocal preflight, run before anything else, in -Check too (the firewall verdict uses it).
+    # -> @{ Peers; Locals; Aliases (interface(s) holding -LanLocal); Bad (refusals - empty = go on); Warnings;
+    #       Dropped (a cached ARP entry of the peer was really removed: only the elevated setup outside SSH does that) }
+    $peers = @(Split-AddressList $LanPeer); $locals = @(Split-AddressList $LanLocal)
+    $out = @{ Peers = $peers; Locals = $locals; Aliases = @(); Bad = @(); Warnings = @(); Dropped = $false }
+    if ([bool] $peers.Count -ne [bool] $locals.Count) {
+        $out.Bad = @('-LanPeer and -LanLocal go together (the peer address, and this machine''s address on that link)')
+        return $out
+    }
+    if (-not $peers.Count) { return $out }
+    $null = Test-InRange '100.64.0.1' $TailnetRange      # throws now on a malformed -TailnetRange
+    $bad = @(Get-LanPeerProblems $peers $TailnetRange)
+    $warnings = @()
+    $mineObj = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                 Where-Object { [string] $_.InterfaceAlias -notlike 'Tailscale*' -and [string] $_.InterfaceAlias -notlike 'Loopback*' })
+    $mine = @($mineObj | ForEach-Object { [string] $_.IPAddress })
+    # The LAN rule is also bound to the interface(s) holding -LanLocal: two networks here reuse one
+    # subnet (building Wi-Fi and the Ethernet link), so the address alone is not where a packet came in.
+    $out.Aliases = @($mineObj | Where-Object { $locals -contains [string] $_.IPAddress } |
+                     ForEach-Object { [string] $_.InterfaceAlias } | Sort-Object -Unique)
+    foreach ($l in $locals) {
+        $ip = ([string] $l).Trim()
+        if (-not (Test-CanonicalIPv4 $ip)) { $bad += "-LanLocal '$l' is not one plain IPv4 address (dotted decimal, no leading zeros)" }
+        elseif ($mine -notcontains $ip) { $bad += "-LanLocal $ip is not an address of this machine's LAN interfaces (have: $($mine -join ', '))" }
+    }
+    foreach ($p in $peers) { if ($mine -contains ([string] $p).Trim()) { $bad += "-LanPeer $p is this machine's own address" } }
+    if ($locals.Count -ne 1) { $bad += '-LanLocal takes exactly one address: this machine''s address on the link to the peer' }
+    elseif (@($out.Aliases).Count -gt 1) {
+        # The rule would be bound to every interface holding it, but ARP is checked on one (review round 6).
+        $bad += "-LanLocal $(([string] $locals[0]).Trim()) is held by $(@($out.Aliases).Count) interfaces ($($out.Aliases -join ', ')): it must name exactly one link"
+    }
+    # Which leg is the link to the peer. Here the building Wi-Fi and the Ethernet link reuse one /24, so
+    # neither the subnet nor the route can tell them apart for certain (both follow configuration and
+    # metrics). The peer must answer ARP on the -LanLocal interface, and an overlapping subnet needs the
+    # owner's -AllowSharedSubnet. The route is reported only (review of 11 Dec, round 2).
+    if (-not $bad.Count) {
+        $localIp = ([string] $locals[0]).Trim()
+        $localObj = @($mineObj | Where-Object { [string] $_.IPAddress -eq $localIp }) | Select-Object -First 1
+        $alias = [string] $localObj.InterfaceAlias
+        $mySubnet = '{0}/{1}' -f $localIp, $localObj.PrefixLength
+        $overlap = @($mineObj | Where-Object { [string] $_.InterfaceAlias -ne $alias -and
+                     (Test-PrefixOverlap ('{0}/{1}' -f $_.IPAddress, $_.PrefixLength) $mySubnet) } |
+                     ForEach-Object { '{0} ({1}/{2})' -f $_.InterfaceAlias, $_.IPAddress, $_.PrefixLength } | Sort-Object -Unique)
+        if ($overlap.Count -and -not $AllowSharedSubnet) {
+            $bad += ("-LanLocal $mySubnet on '$alias' overlaps " + ($overlap -join ', ') + ': no check can tell these networks apart for certain. ' +
+                     'Best: give the link its own subnet on both machines. To accept the overlap, add -AllowSharedSubnet (the peer must still answer ARP on ' + "'$alias').")
+        } elseif ($overlap.Count) {
+            $warnings += ("-LanLocal $mySubnet on '$alias' overlaps " + ($overlap -join ', ') + ' - accepted by -AllowSharedSubnet; a subnet of its own for the link is still the fix')
+        }
+        foreach ($p in $peers) {
+            $peerIp = ([string] $p).Trim()
+            if (-not (Test-InRange $peerIp $mySubnet)) { $bad += "-LanPeer $peerIp is not in the subnet of -LanLocal ($mySubnet)" }
+        }
+    }
+    # Nothing is flushed or pinged for a run that is refused anyway (review round 5).
+    if (-not $bad.Count) {
+        $ifm = @{}
+        foreach ($i in @(Get-NetIPInterface -AddressFamily IPv4 -ConnectionState Connected -ErrorAction SilentlyContinue)) { $ifm[[int] $i.InterfaceIndex] = $i }
+        $routes = @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
+                    Where-Object { $ifm.ContainsKey([int] $_.InterfaceIndex) } |
+                    ForEach-Object { [pscustomobject] @{ DestinationPrefix = [string] $_.DestinationPrefix; InterfaceAlias = [string] $_.InterfaceAlias
+                                                         Metric = [long] $_.RouteMetric + [long] $ifm[[int] $_.InterfaceIndex].InterfaceMetric } })
+        # The peer must answer on the -LanLocal interface NOW (Confirm-LanLeg): one echo from -LanLocal,
+        # then up to 10 s for a confirmed answer. Only the setup proper drops the cached entry first.
+        $flush = Test-FlushNeighbor $Check $Elevated $InSsh
+        foreach ($p in $peers) {
+            $peerIp = ([string] $p).Trim()
+            $leg = Confirm-LanLeg -PeerIp $peerIp -Alias $alias -IfIndex ([uint32] $localObj.InterfaceIndex) -LocalIp $localIp -Flush:$flush -Polls $Polls -WaitMs $WaitMs
+            if ($leg.Dropped) { $out.Dropped = $true }
+            if ($leg.Problem) { $bad += $leg.Problem; continue }
+            $legs = @($leg.Legs)
+            if ($legs.Count -gt 1) { $warnings += "-LanPeer $peerIp also resolves on " + (@($legs | Where-Object { $_ -ne $alias }) -join ', ') + ' - another device holds that address on a network that reuses the subnet' }
+            $via = Select-RouteInterface $peerIp $routes
+            if ($via -ne $alias) {
+                $warnings += ("Windows currently routes $peerIp via '" + $(if ($via) { $via } else { 'no single interface' }) +
+                              "', not '$alias' (interface metrics). SSH from the peer to $localIp still works - replies leave through '$alias' - but this machine's own connections to $peerIp would not use the link")
+            }
+        }
+    }
+    $out.Bad = @($bad); $out.Warnings = @($warnings)
+    return $out
 }
 
 function Get-FirewallVerdict([string] $range, $lanWant = @{}) {
@@ -564,7 +777,9 @@ function Get-FirewallVerdict([string] $range, $lanWant = @{}) {
         }
         if ($lan -and $verdict -eq 'open') {
             $why = if ($weak.Count) { 'a weak-host/forwarding interface exists' } else { Get-LanRuleProblem $af.RemoteAddress $af.LocalAddress $lan }
-            $how += " ($why)"
+            # Who it admits decides the label: other sources -> open; only a binding/record/link mismatch -> not exact.
+            $wide = $weak.Count -or ($why -match '^(its addresses are not single|it admits |it is scoped to local |it is for |the peer .* is not on the link)')
+            $how = $(if ($wide) { 'OPEN BEYOND THE TAILNET AND THE LAN PEER' } else { 'NOT EXACTLY THE LAN PEER' }) + " ($why)"
         }
         $lines += ('rule {0} [{1}] profile={2} remote={3} local={4}{5} -> {6}' -f $r.Name, $r.DisplayName, $r.Profile,
                    (@($af.RemoteAddress) -join ','), (@($af.LocalAddress) -join ','), $bound, $how)
@@ -578,6 +793,33 @@ function Get-FirewallVerdict([string] $range, $lanWant = @{}) {
     if ($otherService) { $lines += "($otherService rule(s) open on TCP 22 by port and program are scoped to another service - they cannot apply to sshd)" }
     if (-not $hits) { $lines += 'no enabled inbound allow rule reaches TCP 22 (sshd cannot be reached from any network)' }
     return @{ Ok = $ok; Hits = $hits; Lines = $lines; LanRules = $lanRules; LanPeers = $lanPeersSeen }
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }    # dot-sourced by the tests: helpers only
+
+# ------------------------------------------------------------------ main
+$ErrorActionPreference = 'Stop'
+$root    = Split-Path -Parent $PSScriptRoot     # read in the body: empty in a 5.1 param default
+if (-not $KeysFrom) { $KeysFrom = Join-Path $env:USERPROFILE '.ssh\peers' }
+$sshDir  = Join-Path $env:ProgramData 'ssh'
+$cfgPath = Join-Path $sshDir 'sshd_config'
+$akPath  = Join-Path $sshDir 'administrators_authorized_keys'
+$bin     = Join-Path $env:SystemRoot 'System32\OpenSSH'
+$sshdExe = Join-Path $bin 'sshd.exe'
+$keygen  = Join-Path $bin 'ssh-keygen.exe'
+$ruleName = 'OpenSSH-Server-In-TCP'
+$inv     = [Globalization.CultureInfo]::InvariantCulture   # this account's culture writes Buddhist years
+$stamp   = (Get-Date).ToString('yyyyMMdd_HHmmss', $inv)
+$script:transcribing = $false
+
+function Step([string] $msg) { Write-Host ''; Write-Host "== $msg" }
+
+function Stop-Here([string] $msg, [int] $code) {
+    Write-Host ''
+    Write-Host "FAIL: $msg"
+    Write-Host 'Nothing after this point was done.'
+    if ($script:transcribing) { Stop-Transcript | Out-Null }
+    exit $code
 }
 
 function Show-Summary([bool] $elevated) {
@@ -658,7 +900,7 @@ function Show-Summary([bool] $elevated) {
             $akKeys = @((Get-KeyLines ([IO.File]::ReadAllText($akPath))).Keys)
             foreach ($peer in @($fw.LanPeers)) {
                 $admits = @($akKeys | Where-Object { $_ -notmatch '^from="([^"]*)"' -or (Test-FromAdmits $Matches[1] $peer) })
-                if (-not $admits.Count) { Write-Host "    WARNING: no authorized key accepts logins from the LAN peer $peer - add it to that key's from= and run again" }
+                if (-not $admits.Count) { Write-Host "    WARNING: no authorized key is known to accept logins from the LAN peer $peer - list it in that key's from= as a plain address or network (dotted decimal) and run again" }
             }
         } else { $ok = $false; $notes += 'no administrators_authorized_keys - nobody can log in'; Write-Host 'authorized keys:         none' }
     } else { Write-Host 'effective config, keys:  need elevation'; $notes += 'effective config and keys not verified (no elevation)' }
@@ -681,80 +923,31 @@ function Show-Summary([bool] $elevated) {
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $elevated = ([Security.Principal.WindowsPrincipal] $identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
-# -LanPeer / -LanLocal: checked before anything else, in -Check too (the firewall verdict uses them).
-$script:lanPeers = @(Split-AddressList $LanPeer)
-$script:lanLocals = @(Split-AddressList $LanLocal)
-$script:lanAliases = @()
-$script:lanWarnings = @()
-if ([bool] $script:lanPeers.Count -ne [bool] $script:lanLocals.Count) {
-    Write-Host 'REFUSED - nothing was changed: -LanPeer and -LanLocal go together (the peer address, and this machine''s address on that link).'
+# A setup run that will be refused anyway stops before the LAN preflight pings and waits (review round 6).
+if (-not $Check -and -not $elevated) {
+    Write-Host 'NOT ELEVATED - nothing was changed.'
+    Write-Host 'Open "Windows PowerShell" with "Run as administrator" and run this script again,'
+    Write-Host 'or add -Check to only report the current state.'
     exit 1
 }
-if ($script:lanPeers.Count) {
-    $null = Test-InRange '100.64.0.1' $TailnetRange      # throws now on a malformed -TailnetRange
-    $bad = @(Get-LanPeerProblems $script:lanPeers $TailnetRange)
-    $mineObj = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-                 Where-Object { [string] $_.InterfaceAlias -notlike 'Tailscale*' -and [string] $_.InterfaceAlias -notlike 'Loopback*' })
-    $mine = @($mineObj | ForEach-Object { [string] $_.IPAddress })
-    # The LAN rule is also bound to the interface(s) holding -LanLocal: two networks here reuse one
-    # subnet (building Wi-Fi and the Ethernet link), so the address alone is not where a packet came in.
-    $script:lanAliases = @($mineObj | Where-Object { $script:lanLocals -contains [string] $_.IPAddress } |
-                           ForEach-Object { [string] $_.InterfaceAlias } | Sort-Object -Unique)
-    foreach ($l in $script:lanLocals) {
-        $ip = ([string] $l).Trim()
-        if (-not (Test-CanonicalIPv4 $ip)) { $bad += "-LanLocal '$l' is not one plain IPv4 address (dotted decimal, no leading zeros)" }
-        elseif ($mine -notcontains $ip) { $bad += "-LanLocal $ip is not an address of this machine's LAN interfaces (have: $($mine -join ', '))" }
-    }
-    foreach ($p in $script:lanPeers) { if ($mine -contains ([string] $p).Trim()) { $bad += "-LanPeer $p is this machine's own address" } }
-    if ($script:lanLocals.Count -ne 1) { $bad += '-LanLocal takes exactly one address: this machine''s address on the link to the peer' }
-    # Which leg is the link to the peer. Here the building Wi-Fi and the Ethernet link reuse one /24, so
-    # neither the subnet nor the route can tell them apart for certain (both follow configuration and
-    # metrics). The peer must answer ARP on the -LanLocal interface, and an overlapping subnet needs the
-    # owner's -AllowSharedSubnet. The route is reported only (review of 11 Dec, round 2).
-    if (-not $bad.Count) {
-        $localIp = ([string] $script:lanLocals[0]).Trim()
-        $localObj = @($mineObj | Where-Object { [string] $_.IPAddress -eq $localIp }) | Select-Object -First 1
-        $alias = [string] $localObj.InterfaceAlias
-        $mySubnet = '{0}/{1}' -f $localIp, $localObj.PrefixLength
-        $overlap = @($mineObj | Where-Object { [string] $_.InterfaceAlias -ne $alias -and
-                     (Test-PrefixOverlap ('{0}/{1}' -f $_.IPAddress, $_.PrefixLength) $mySubnet) } |
-                     ForEach-Object { '{0} ({1}/{2})' -f $_.InterfaceAlias, $_.IPAddress, $_.PrefixLength } | Sort-Object -Unique)
-        if ($overlap.Count -and -not $AllowSharedSubnet) {
-            $bad += ("-LanLocal $mySubnet on '$alias' overlaps " + ($overlap -join ', ') + ': no check can tell these networks apart for certain. ' +
-                     'Best: give the link its own subnet on both machines. To accept the overlap, add -AllowSharedSubnet (the peer must still answer ARP on ' + "'$alias').")
-        } elseif ($overlap.Count) {
-            $script:lanWarnings += ("-LanLocal $mySubnet on '$alias' overlaps " + ($overlap -join ', ') + ' - accepted by -AllowSharedSubnet; a subnet of its own for the link is still the fix')
-        }
-        $ifm = @{}
-        foreach ($i in @(Get-NetIPInterface -AddressFamily IPv4 -ConnectionState Connected -ErrorAction SilentlyContinue)) { $ifm[[int] $i.InterfaceIndex] = $i }
-        $routes = @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
-                    Where-Object { $ifm.ContainsKey([int] $_.InterfaceIndex) } |
-                    ForEach-Object { [pscustomobject] @{ DestinationPrefix = [string] $_.DestinationPrefix; InterfaceAlias = [string] $_.InterfaceAlias
-                                                         Metric = [long] $_.RouteMetric + [long] $ifm[[int] $_.InterfaceIndex].InterfaceMetric } })
-        foreach ($p in $script:lanPeers) {
-            $peerIp = ([string] $p).Trim()
-            if (-not (Test-InRange $peerIp $mySubnet)) { $bad += "-LanPeer $peerIp is not in the subnet of -LanLocal ($mySubnet)"; continue }
-            # One echo from -LanLocal so the neighbour cache holds the peer if it is on that link; the
-            # reply itself does not matter (ARP comes first, and the peer may drop ICMP).
-            $null = Invoke-Native 'ping.exe' @('-n', '1', '-w', '1000', '-S', $localIp, $peerIp)
-            $legs = @(Get-NeighborLegs @(Get-NetNeighbor -IPAddress $peerIp -AddressFamily IPv4 -ErrorAction SilentlyContinue))
-            if ($legs -notcontains $alias) {
-                $bad += "-LanPeer $peerIp does not answer ARP on '$alias' (from $localIp): is the cable in and the peer switched on? If the link is down, wait - do not use another address"
-                continue
-            }
-            if ($legs.Count -gt 1) { $script:lanWarnings += "-LanPeer $peerIp also resolves on " + (@($legs | Where-Object { $_ -ne $alias }) -join ', ') + ' - another device holds that address on a network that reuses the subnet' }
-            $via = Select-RouteInterface $peerIp $routes
-            if ($via -ne $alias) {
-                $script:lanWarnings += ("Windows currently routes $peerIp via '" + $(if ($via) { $via } else { 'no single interface' }) +
-                                        "', not '$alias' (interface metrics). SSH from the peer to $localIp still works - replies leave through '$alias' - but this machine's own connections to $peerIp would not use the link")
-            }
-        }
-    }
-    if ($bad.Count) {
-        Write-Host 'REFUSED - nothing was changed:'
-        $bad | ForEach-Object { Write-Host "  - $_" }
-        exit 1
-    }
+if (-not $Check -and ($env:SSH_CONNECTION -or $env:SSH_CLIENT)) {
+    Write-Host 'This is an SSH session - nothing was changed. Run the setup from the console or RDP:'
+    Write-Host 'it may restart sshd, which would cut this session off half way. (-Check is fine here.)'
+    exit 1
+}
+
+# -LanPeer / -LanLocal: checked before anything else, in -Check too (the firewall verdict uses them).
+$pre = Invoke-LanPreflight -LanPeer $LanPeer -LanLocal $LanLocal -AllowSharedSubnet ([bool] $AllowSharedSubnet) -TailnetRange $TailnetRange `
+                           -Check ([bool] $Check) -Elevated ([bool] $elevated) -InSsh ([bool] ($env:SSH_CONNECTION -or $env:SSH_CLIENT))
+$script:lanPeers = @($pre.Peers)
+$script:lanLocals = @($pre.Locals)
+$script:lanAliases = @($pre.Aliases)
+$script:lanWarnings = @($pre.Warnings)
+if ($pre.Bad.Count) {
+    if ($pre.Dropped) { Write-Host 'REFUSED - no setting was changed (only the peer''s cached ARP entry was dropped; Windows learns it again):' }
+    else { Write-Host 'REFUSED - nothing was changed:' }
+    $pre.Bad | ForEach-Object { Write-Host "  - $_" }
+    exit 1
 }
 
 $script:lanWant = @{ Peers = $script:lanPeers; Locals = $script:lanLocals; Aliases = $script:lanAliases }
@@ -764,17 +957,6 @@ if ($Check) {
     Show-Summary $elevated | Out-Null
     if ($script:summaryOk -ne $true) { exit 4 }
     if ($elevated) { exit 0 } else { exit 2 }     # 2: nothing wrong seen, but not everything could be read
-}
-if (-not $elevated) {
-    Write-Host 'NOT ELEVATED - nothing was changed.'
-    Write-Host 'Open "Windows PowerShell" with "Run as administrator" and run this script again,'
-    Write-Host 'or add -Check to only report the current state.'
-    exit 1
-}
-if ($env:SSH_CONNECTION -or $env:SSH_CLIENT) {
-    Write-Host 'This is an SSH session - nothing was changed. Run the setup from the console or RDP:'
-    Write-Host 'it may restart sshd, which would cut this session off half way. (-Check is fine here.)'
-    exit 1
 }
 $null = Test-InRange '100.64.0.1' $TailnetRange      # throws now on a malformed -TailnetRange
 
@@ -828,7 +1010,7 @@ if ($script:lanPeers.Count) {
     } catch {
         $err = $_.Exception.Message
         $now = Get-NetFirewallRule -Name $LanRuleName -ErrorAction SilentlyContinue
-        $state = if ($now) { "$LanRuleName is still there (the earlier rule was not removed) - it is checked below on the next run" }
+        $state = if ($now) { "$LanRuleName is still there (the earlier rule was not removed) - it is checked again when this script runs next" }
                  elseif ($lanRule) { "no $LanRuleName exists now (the earlier one was removed), so SSH from the LAN peer is closed until this runs successfully" }
                  else { "no $LanRuleName exists" }
         Stop-Here ("could not write ${LanRuleName}: $err - read back: $state") 3
@@ -898,7 +1080,10 @@ if (Test-Path -LiteralPath $KeysFrom) {
         foreach ($e in $r.Errors) { $problems += "$($f.Name): $e" }
         if (-not $r.Errors.Count) {
             $fp = Invoke-Native $keygen @('-lf', $f.FullName)       # the real parser must agree
+            # ...on exactly the same keys (Test-StagedKeysRead)
+            $differ = Test-StagedKeysRead $r.Keys $fp.Out
             if ($fp.Code -ne 0) { $problems += "$($f.Name): ssh-keygen cannot read it: $($fp.Out)" }
+            elseif ($differ) { $problems += "$($f.Name): $differ" }
             else { $staged += $r.Keys; Write-Host "staged $($f.Name): $($fp.Out)" }
         }
     }
