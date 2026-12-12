@@ -292,11 +292,11 @@ foreach ($c in @(
         @('fd7a:115c:a1e0::/48,192.0.2.10', $true, 'a valid IPv6 network keeps the list valid (it never matches an IPv4 client)'),
         @('fd7a:115c:a1e0::/48', $false, '...and alone it admits no IPv4 client'),
         @('192.0.2.1`0', $false, 'a backquote is a plain character, not an escape'),
-        @('192.0.2.10,foo[1]', $true, 'brackets are plain characters: the list stays valid'),
+        @('192.0.2.10,foo[1]', $false, 'an element outside the modelled forms (a name) is not trusted: "not known to accept" (round 5)'),
         @('192.0.2.1[0]', $false, '...and they are not a character class'),
         @('192.0.2.10,192.0.2.0/200', $true, 'a mask over 128 makes the element plain text, not an error'),
-        @('192.0.2.10,192.0.2/24', $false, 'a short-form network (Windows may read it with host bits set) counts as invalid'),
-        @('192.0.2.10,192.0.2.010/32', $false, 'a zero-padded network counts as invalid'),
+        @('192.0.2.10,192.0.2/24', $false, 'a short-form address (Windows getaddrinfo reads it its own way) is not known'),
+        @('192.0.2.10,192.0.2.010/32', $false, 'a zero-padded address (Windows reads it as octal) is not known'),
         @('192.0.2.10/abc', $false, 'an unparsable mask makes plain text: no match'),
         @('192.0.2.10,192.0.2.0/abc', $true, '...and does not invalidate the list'),
         @('192.0.2.*,!192.0.2.1?', $false, 'a negated wildcard refuses'),
@@ -306,6 +306,32 @@ foreach ($c in @(
         @('!', $false, 'a lone ! is an empty element'))) {
     ok ((Test-FromAdmits $c[0] $P) -eq $c[1]) "from=`"$($c[0])`": $($c[2])"
 }
+# review round 5: only forms modelled exactly on OpenSSH 7.7 and 9.5 count as "admits"
+$fullwidth24 = [string] [char] 0xFF12 + [char] 0xFF14
+$thaiOne = [string] [char] 0x0E51
+foreach ($c in @(
+        @('192.0.2.0/024', $true, 'a zero-padded mask is read as a number (strtoul): /024 = /24'),
+        @('192.0.2.10,192.0.2.0/024', $true, '...also after another element'),
+        @('192.0.2.10/032', $true, '/032 = /32'),
+        @('192.0.2.10,192.0.2.0/0000000000000024', $true, 'a long run of leading zeros is still /24'),
+        @('192.0.2.10,192.0.2.10/+24', $false, 'a signed mask: 7.7 (this Gateway) reads +24 and voids the list, 9.5 reads text - not known'),
+        @('192.0.2.0/+24', $false, '...either way it is not known to admit'),
+        @('192.0.2.10,0xc0.0.2.10/24', $false, 'a hex address (Windows reads it) is not known'),
+        @('192.0.2.10,3221225994', $false, 'a single-number address (Windows reads it) is not known'),
+        @('192.0.2.10,x\', $false, 'a backslash is not known (staging refuses it anyway)'),
+        @("192.0.2.10,192.0.2.0/$fullwidth24", $true, 'non-ASCII digits in a mask are plain text, as in sshd (strtoul reads none) - and do not throw'),
+        @("192.0.2.1$thaiOne", $false, 'a Thai digit in the address is not known - and does not throw'),
+        @('192.0.2.1', $false, 'a whole-address pattern must match whole (no prefix match)'),
+        @('2.10', $false, '...and no suffix match'),
+        @('192.0.2.10*', $true, 'a * matches the empty run'),
+        @('fd7a:115c:a1e0:8000::/48,192.0.2.10', $false, 'IPv6 host bit right after the mask voids the list'),
+        @('fd7a:115c:a1e0::/47,192.0.2.10', $true, 'IPv6 /47 with its last network bit set is still a valid network'),
+        @('192.0.2.*/24,192.0.2.10', $true, 'a wildcard with a mask is plain text: valid list, no match'),
+        @('192.0.2.10,192.0.2.0/24x', $true, 'a mask with trailing text is plain text in every version'))) {
+    ok ((Test-FromAdmits $c[0] $P) -eq $c[1]) "from=`"$($c[0])`": $($c[2])"
+}
+ok (@((Get-KeyLines ('from="192.0.2.10,x\" ' + $k)).Errors).Count -eq 1) 'staging refuses a from= holding a backslash (sshd would drop the whole line)'
+ok (@((Get-KeyLines ('from="192.0.2.10" ' + $k)).Keys).Count -eq 1) '...a plain from= still stages'
 
 # who may drop a cached neighbour entry
 ok (Test-FlushNeighbor $false $true $false) 'the elevated setup drops the cached entry of the peer'
@@ -317,14 +343,17 @@ ok (@($NeighborFlushStates).Count -eq 6 -and $NeighborFlushStates -notcontains '
 # Confirm-LanLeg against a simulated neighbour cache: the cmdlets it calls are replaced by functions of the
 # same name (from here to the end of the file). $L sits on $E, 192.0.2.30 on $W; the peer's cable is in $script:peerLeg.
 $WL = '192.0.2.30'
+$ifIndexOf = @{ 'Ethernet 4' = 3; 'Wi-Fi 2' = 7; 'Ethernet 9' = 11 }
 function Remove-NetNeighbor {
+    # like the real one: exact -InterfaceIndex; no -State = every state, Permanent included
     [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
-    param($IPAddress, $InterfaceAlias, $State)
-    $script:log += [pscustomobject] @{ Cmd = 'remove'; IP = [string] $IPAddress; Alias = [string] $InterfaceAlias; State = @($State)
+    param($IPAddress, $InterfaceIndex, $InterfaceAlias, $State)
+    $states = if ($PSBoundParameters.ContainsKey('State')) { @($State | ForEach-Object { [string] $_ }) } else { @('Unreachable', 'Incomplete', 'Probe', 'Delay', 'Stale', 'Reachable', 'Permanent') }
+    $script:log += [pscustomobject] @{ Cmd = 'remove'; IP = [string] $IPAddress; Index = $InterfaceIndex; ByAlias = $PSBoundParameters.ContainsKey('InterfaceAlias'); State = $states
                                        NoPrompt = ($PSBoundParameters.ContainsKey('Confirm') -and -not $PSBoundParameters['Confirm']) }
     if ($script:removeMode -eq 'throw') { throw 'Access is denied.' }
     if ($script:removeMode -eq 'error') { Write-Error -Message 'Access is denied.' -Category PermissionDenied; return }
-    $hit = @($script:nb | Where-Object { [string] $_.InterfaceAlias -eq [string] $InterfaceAlias -and @($State) -contains [string] $_.State })
+    $hit = @($script:nb | Where-Object { $ifIndexOf[[string] $_.InterfaceAlias] -eq $InterfaceIndex -and $states -contains [string] $_.State })
     if (-not $hit.Count) { Write-Error -Message 'No matching MSFT_NetNeighbor objects found' -Category ObjectNotFound; return }
     $script:nb = @($script:nb | Where-Object { $hit -notcontains $_ })
 }
@@ -340,23 +369,23 @@ function Invoke-Native([string] $exe, [string[]] $arguments) {
 function Get-NetNeighbor { [CmdletBinding()] param($IPAddress, $AddressFamily) $script:polls++; return @($script:nb) }
 function Start-Sleep {
     param([int] $Milliseconds)
-    $script:sleeps++
+    $script:sleeps++; $script:slept += $Milliseconds
     if ($script:revalidateAfter -gt 0 -and $script:sleeps -eq $script:revalidateAfter) {   # Windows re-checks a Stale line by itself
         $script:nb = @($script:nb | ForEach-Object { if ($_.State -eq 'Stale') { Nb $_.InterfaceAlias $_.LinkLayerAddress 'Reachable' } else { $_ } })
     }
 }
 function Reset-Net($entries, [bool] $up = $true, [string] $leg = $E, [int] $revalidateAfter = 0, [string] $removeMode = 'normal') {
     $script:nb = @($entries); $script:peerUp = $up; $script:peerLeg = $leg; $script:revalidateAfter = $revalidateAfter
-    $script:removeMode = $removeMode; $script:log = @(); $script:sleeps = 0; $script:polls = 0
+    $script:removeMode = $removeMode; $script:log = @(); $script:sleeps = 0; $script:polls = 0; $script:slept = 0
 }
-function Leg([string] $alias = $E, [string] $local = $L, [switch] $Flush) { Confirm-LanLeg -PeerIp $P -Alias $alias -LocalIp $local -Flush:$Flush -Polls 6 -WaitMs 0 }
+function Leg([string] $alias = $E, [string] $local = $L, [switch] $Flush) { Confirm-LanLeg -PeerIp $P -Alias $alias -IfIndex $ifIndexOf[$alias] -LocalIp $local -Flush:$Flush -Polls 6 -WaitMs 0 }
 $macE = 'D0-00-00-00-00-01'; $macW = '1C-00-00-00-00-02'
 
 Reset-Net @((Nb $E $macE 'Stale'))
 $res = Leg -Flush
 ok ($res.Problem -eq '') 'setup, peer up: a fresh answer on the -LanLocal interface' $res.Problem
 $rm = @($script:log | Where-Object { $_.Cmd -eq 'remove' })
-ok ($rm.Count -eq 1 -and $rm[0].IP -eq $P -and $rm[0].Alias -eq $E) 'the setup drops the peer entry on the -LanLocal interface only'
+ok ($rm.Count -eq 1 -and $rm[0].IP -eq $P -and $rm[0].Index -eq 3 -and -not $rm[0].ByAlias) 'the setup drops the peer entry on the -LanLocal interface only, chosen by index (an alias is a wildcard there)'
 ok ($rm.Count -eq 1 -and $rm[0].NoPrompt) '...without a confirmation prompt (-Confirm:$false; Remove-NetNeighbor is ConfirmImpact High)'
 ok ($rm.Count -eq 1 -and -not (Compare-Object @($rm[0].State) $NeighborFlushStates)) '...in every dynamic state and never Permanent'
 $pg = @($script:log | Where-Object { $_.Cmd -eq 'ping' })
@@ -376,20 +405,28 @@ $res = Leg
 ok ($res.Problem -eq '' -and $script:sleeps -eq 3) '-Check waits for a Stale entry to be confirmed' "sleeps $($script:sleeps) $($res.Problem)"
 Reset-Net @((Nb $E $macE 'Stale')) -up $false
 $res = Leg
-ok ($res.Problem -match 'did not answer ARP') 'a Stale entry alone is not an answer'
+ok ($res.Problem -match 'did not answer ARP' -and $res.Problem -notmatch 'resolves on') 'a Stale entry alone is not an answer (and it is on the -LanLocal leg: one cause)'
 Reset-Net @((Nb $E $macE 'Permanent')) -up $false
 $res = Leg -Flush
 ok ($res.Problem -eq '' -and @($script:nb | Where-Object { $_.State -eq 'Permanent' }).Count -eq 1) "a static entry (the owner's pin) survives the flush and counts"
+Reset-Net @((Nb $W $macW 'Reachable'), (Nb $E $macE 'Stale')) -up $false -revalidateAfter 3
+$res = Leg
+ok ($res.Problem -eq '' -and $script:sleeps -eq 3) '-Check keeps waiting for the -LanLocal leg even when another leg is already confirmed (round 5)' "sleeps $($script:sleeps) $($res.Problem)"
+Reset-Net @() -up $false
+$res = Confirm-LanLeg -PeerIp $P -Alias $E -IfIndex 3 -LocalIp $L
+ok ($res.Problem -match 'within 10 s' -and $script:slept -eq 10000 -and $script:polls -ge 20) 'by default it waits 10 s in 20 polls before refusing' "slept $($script:slept) polls $($script:polls)"
 
 # the two ways the answer can come from the wrong leg (review round 4, D2): never advise switching -LanLocal
 Reset-Net @((Nb $W $macW 'Reachable')) -up $false -leg $E
 $res = Leg -Flush
 ok ($res.Problem -match "resolves on 'Wi-Fi 2'" -and $res.Problem -match "link on 'Ethernet 4' is down" -and $res.Problem -match 'not this machine''s address on the cable') 'correct -LanLocal, link down, a stranger holds the address on the other network: both causes named' $res.Problem
 ok ($res.Problem -match 'do not switch -LanLocal' -and $res.Problem -notmatch 'check -LanLocal$') '...and it says not to switch -LanLocal'
+ok ($res.Problem -match "if it is 'Wi-Fi 2', run again with that interface's address" -and $res.Problem -match "if it is 'Ethernet 4', wait for the link") '...each instruction names the right interface (round 5)'
 ok (@($res.Legs) -contains $W) '...and lists the other leg'
 Reset-Net @((Nb $E $macE 'Reachable')) -up $true -leg $E
 $res = Leg $W $WL -Flush
 ok ($res.Problem -match "resolves on 'Ethernet 4'" -and $res.Problem -match 'do not switch -LanLocal') 'wrong -LanLocal (the Wi-Fi address) with the peer cached on the Ethernet: same two-cause message' $res.Problem
+ok ($res.Problem -match "if it is 'Ethernet 4', run again with that interface's address" -and $res.Problem -match "if it is 'Wi-Fi 2', wait for the link") '...mirrored instructions name the right interfaces'
 Reset-Net @() -up $true -leg $E
 $res = Leg $W $WL -Flush
 ok ($res.Problem -match "is -LanLocal this machine's address on the cable" -and $res.Problem -match 'do not switch') 'wrong -LanLocal with nothing cached elsewhere: asks about -LanLocal, still no switching advice' $res.Problem
@@ -448,6 +485,69 @@ ok ($v.Ok -and (LanLine $v) -like '*-> exactly the LAN peer') '-Check without -L
 $script:fw = @((FwRule 'OpenSSH-Server-In-TCP' @('Any') @('Any') @('Any')))
 $v = Get-FirewallVerdict $TR $want
 ok (-not $v.Ok -and ($v.Lines -join ' | ') -match 'OpenSSH-Server-In-TCP .*-> OPEN BEYOND THE TAILNET AND THE LAN PEER') 'the stock rule wide open: OPEN, not ready'
+
+# D4 labels, the two alternatives the round-4 tests did not reach (review round 5)
+$v = Verdict (FwRule $LanRuleName @($P) @($L, $WL) @($E, $W) (Format-LanRecord @($P) @($L, $WL) @($E, $W))) @{ Peers = @($P); Locals = @($L, $WL); Aliases = @($E, $W) }
+ok (-not $v.Ok -and (LanLine $v) -match '-> OPEN BEYOND THE TAILNET AND THE LAN PEER \(it is for 2 local') 'a rule for both legs, even asked for and recorded: OPEN' (LanLine $v)
+function Get-NetIPInterface { [CmdletBinding()] param($AddressFamily, $ConnectionState) @((If_ $E 'Disabled' 'Enabled'), (If_ $W 'Disabled' 'Disabled')) }
+$v = Verdict (FwRule $LanRuleName @($P) @($L) @($E) $rec)
+ok (-not $v.Ok -and (LanLine $v) -match '-> OPEN BEYOND THE TAILNET AND THE LAN PEER \(a weak-host/forwarding interface exists\)') 'with a forwarding interface even the exact LAN rule is OPEN' (LanLine $v)
+
+# the whole LAN preflight (Invoke-LanPreflight): which run may drop the cache, and what refuses (review round 5)
+function Addr([string] $ip, [string] $alias, [int] $idx, [int] $len) { [pscustomobject] @{ IPAddress = $ip; InterfaceAlias = $alias; InterfaceIndex = $idx; PrefixLength = $len } }
+function Get-NetIPAddress { [CmdletBinding()] param($AddressFamily)
+    @((Addr $L $E 3 24), (Addr $WL $W 7 24), (Addr '100.64.0.10' 'Tailscale' 9 32), (Addr '127.0.0.1' 'Loopback Pseudo-Interface 1' 1 8)) }
+function Get-NetIPInterface { [CmdletBinding()] param($AddressFamily, $ConnectionState)
+    @([pscustomobject] @{ InterfaceIndex = 3; InterfaceAlias = $E; InterfaceMetric = 35 }, [pscustomobject] @{ InterfaceIndex = 7; InterfaceAlias = $W; InterfaceMetric = 50 }) }
+$script:routeMetricW = 256
+function Get-NetRoute { [CmdletBinding()] param($AddressFamily, $PolicyStore)
+    @([pscustomobject] @{ DestinationPrefix = '192.0.2.0/24'; InterfaceAlias = $E; InterfaceIndex = 3; RouteMetric = 256 },
+      [pscustomobject] @{ DestinationPrefix = '192.0.2.0/24'; InterfaceAlias = $W; InterfaceIndex = 7; RouteMetric = $script:routeMetricW }) }
+function Pre([bool] $check, [bool] $elev, [bool] $ssh, [string] $peer = $P, [string] $local = $L, [bool] $shared = $true) {
+    Invoke-LanPreflight $peer $local $shared $TR $check $elev $ssh 6 0
+}
+function Cmds { @($script:log | ForEach-Object { $_.Cmd }) -join ',' }
+
+Reset-Net @((Nb $E $macE 'Stale')) -up $true
+$o = Pre $false $true $false
+ok (-not @($o.Bad).Count -and $o.Flushed -and (Cmds) -eq 'remove,ping') 'elevated setup outside SSH: drops the cached entry, then pings, then accepts' ((@($o.Bad) -join ' | ') + ' / ' + (Cmds))
+ok (@($script:log | Where-Object { $_.Cmd -eq 'remove' })[0].Index -eq 3) '...on the -LanLocal interface (index 3)'
+ok (@($o.Aliases).Count -eq 1 -and $o.Aliases[0] -eq $E -and $o.Peers[0] -eq $P -and $o.Locals[0] -eq $L) '...and returns the peer, the local address and its interface'
+ok (@($o.Warnings | Where-Object { $_ -match 'accepted by -AllowSharedSubnet' }).Count -eq 1) '...with the shared-subnet warning'
+foreach ($c in @(@($true, $true, $false, '-Check, elevated'), @($true, $false, $false, '-Check, not elevated'),
+                 @($false, $false, $false, 'setup, not elevated'), @($false, $true, $true, 'elevated setup inside SSH'))) {
+    Reset-Net @((Nb $E $macE 'Reachable')) -up $true
+    $o = Pre $c[0] $c[1] $c[2]
+    ok (-not @($o.Bad).Count -and -not $o.Flushed -and (Cmds) -eq 'ping') "$($c[3]): drops nothing" ((@($o.Bad) -join ' | ') + ' / ' + (Cmds))
+}
+Reset-Net @((Nb $E $macE 'Reachable')) -up $false
+$o = Pre $false $true $false
+ok (@($o.Bad | Where-Object { $_ -match 'did not answer ARP' }).Count -eq 1 -and $o.Flushed) 'elevated setup, peer gone: the old Reachable line no longer passes (round 3, D1, through the main path)' (@($o.Bad) -join ' | ')
+Reset-Net @((Nb $E $macE 'Stale')) -up $true
+$o = Pre $false $true $false -shared $false
+ok (@($o.Bad | Where-Object { $_ -match 'overlaps' }).Count -eq 1 -and (Cmds) -eq '' -and -not $o.Flushed) 'overlap without -AllowSharedSubnet: refused before any flush or ping' ((@($o.Bad) -join ' | ') + ' / ' + (Cmds))
+Reset-Net @() -up $true
+$o = Pre $false $true $false -peer '198.51.100.7'
+ok (@($o.Bad | Where-Object { $_ -match 'not in the subnet of -LanLocal' }).Count -eq 1 -and (Cmds) -eq '') 'a peer off the -LanLocal subnet: refused, nothing flushed or pinged'
+$o = Pre $false $true $false -local '192.0.2.99'
+ok (@($o.Bad | Where-Object { $_ -match 'not an address of this machine' }).Count -eq 1 -and (Cmds) -eq '') '-LanLocal that is not this machine''s: refused'
+$o = Pre $false $true $false -local '100.64.0.10'
+ok (@($o.Bad | Where-Object { $_ -match 'not an address of this machine''s LAN interfaces' }).Count -eq 1) 'the Tailscale address is not a LAN address'
+$o = Pre $false $true $false -local "$L,$WL"
+ok (@($o.Bad | Where-Object { $_ -match 'exactly one address' }).Count -eq 1 -and (Cmds) -eq '') 'two -LanLocal addresses: refused'
+$o = Invoke-LanPreflight $P '' $true $TR $false $true $false 6 0
+ok (@($o.Bad | Where-Object { $_ -match 'go together' }).Count -eq 1) '-LanPeer without -LanLocal: refused'
+Reset-Net @() -up $true
+$o = Invoke-LanPreflight '' '' $false $TR $false $true $false 6 0
+ok (-not @($o.Bad).Count -and -not @($o.Peers).Count -and (Cmds) -eq '') 'no LAN switches: nothing checked, nothing pinged'
+Reset-Net @((Nb $W $macW 'Stale')) -up $true
+$o = Pre $false $true $false
+ok (-not @($o.Bad).Count -and @($o.Warnings | Where-Object { $_ -match "also resolves on Wi-Fi 2" }).Count -eq 1) 'a stranger cached on the other leg: accepted with a warning' (@($o.Warnings) -join ' | ')
+$script:routeMetricW = 1
+Reset-Net @() -up $true
+$o = Pre $false $true $false
+ok (-not @($o.Bad).Count -and @($o.Warnings | Where-Object { $_ -match "routes 192.0.2.10 via 'Wi-Fi 2'" }).Count -eq 1) 'Windows routing the peer via the Wi-Fi: reported, not refused' (@($o.Warnings) -join ' | ')
+$script:routeMetricW = 256
 
 Write-Host ''
 Write-Host ("{0} checks, {1} failure(s)" -f $script:count, $script:fails)
