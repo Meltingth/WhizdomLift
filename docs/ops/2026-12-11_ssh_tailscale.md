@@ -1,4 +1,76 @@
-# SSH ระหว่าง Gateway กับ Dell ผ่าน Tailscale — 11 ธ.ค. 2026
+# SSH ระหว่าง Gateway กับ Dell — Tailscale (11 ธ.ค.) → LAN (12 ธ.ค. 2026)
+
+> ## 🔄 ตั้งแต่ 12 ธ.ค. 2026 ใช้ทาง LAN — อ่านส่วนนี้ก่อน
+>
+> เจ้าของสั่งเมื่อ 11 ธ.ค. ให้ต่อ Server (Dell) ผ่าน LAN ที่ `192.168.1.100` แทน Tailscale
+> และอนุมัติให้เปิด SSH ทางแลนทั้งสองฝั่ง (สั่งทั้งใน session ฝั่ง Gateway และฝั่ง Dell)
+> ค่าทั้งหมดในหัวข้อนี้เป็น **config จริงของเครื่อง production** เก็บบน GitHub ตามที่เจ้าของอนุมัติให้เก็บข้อมูลการเชื่อมต่อ SSH
+> ของทั้งสองเครื่อง (ดูกล่องข้างล่าง) · ส่วนที่เหลือของไฟล์คือการตั้งค่าทาง Tailscale เมื่อ 11 ธ.ค. ซึ่งยังอยู่ในเครื่อง
+>
+> | | Gateway | Dell |
+> |---|---|---|
+> | ที่อยู่บนสาย LAN | `192.168.1.99` บน `Ethernet 4` ✔ | `192.168.1.100` ✔ (ตอบจากสาย Ethernet 4 ของ Gateway) |
+> | Tailscale ตอนนี้ | `Tailscale is stopped.` (อ่าน 12 ธ.ค. 23:03) ✔ | Stopped (Dell รายงาน) |
+> | firewall ขาเข้า TCP 22 ทาง LAN | `WhizdomLift-SSH-In-LAN`: remote `192.168.1.100` → local `192.168.1.99` บน interface `Ethernet 4` เท่านั้น ✔ | `LMSNG-SSH-In-LAN-Gateway`: remote `192.168.1.99` → local `192.168.1.100` บน interface Ethernet (Dell รายงาน) |
+> | key ของอีกเครื่อง | `from="100.91.122.61,192.168.1.100"` ✔ | `from="100.101.11.89,192.168.1.99"` (Dell รายงาน) |
+> | sshd | key อย่างเดียว ไม่มี `AllowUsers` ✔ | key อย่างเดียว + `AllowUsers apisi@100.101.11.89 apisi@192.168.1.99` (Dell รายงาน) |
+>
+> **ฝั่ง Gateway** ตั้งด้วย `scripts\setup_ssh_tailscale.ps1 -LanPeer 192.168.1.100 -LanLocal 192.168.1.99 -AllowSharedSubnet`
+> เจ้าของรันแบบ elevated 12 ธ.ค. 22:57 และ 22:58 ได้ `READY` ทั้งสองรอบ (`ssh_setup_20261212_225745.txt`, `ssh_setup_20261212_225839.txt`)
+> · rule LAN ผูก interface และเก็บค่าที่ขอไว้ใน description · ถ้าอ่านกลับแล้วไม่ตรง สคริปต์ลบ rule ทิ้ง (fail closed)
+>
+> **`~/.ssh/config`** — ชื่อเรียกเดิม แต่ชี้ไปที่ LAN · `HostKeyAlias` ทำให้เครื่องที่ตอบที่ IP LAN ต้องถือ host key ตัวเดียวกับที่ตรวจทาง Tailscale แล้ว
+> เครื่องอื่นที่ได้ IP นี้ไปจะถูกปฏิเสธ ไม่ใช่ถูกเชื่อ
+>
+> ```
+> # บน Gateway: C:\Users\Administrator\.ssh\config  (ของเดิมสำรองไว้ที่ config.bak-20261211-tailscale) ✔
+> Host whizdomlift-dell
+>     HostName 192.168.1.100
+>     HostKeyAlias whizdomlift-dell
+>     User apisi
+>     IdentityFile ~/.ssh/id_ed25519
+>     IdentitiesOnly yes
+>     StrictHostKeyChecking yes
+>     ConnectTimeout 10
+> # known_hosts ของ Gateway มีบรรทัดเพิ่ม (key เดียวกับบรรทัด 100.91.122.61):
+> # whizdomlift-dell ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHDKHB3YRsNU1N0mxA0uFRXi6cnN3r9OJon5aQh5UqKX
+>
+> # บน Dell (Dell รายงาน — ตั้งไว้ตั้งแต่ 11 ธ.ค. ~11:40)
+> Host whizdomlift-gateway gateway
+>     HostName 192.168.1.99
+>     HostKeyAlias 100.101.11.89
+>     User administrator
+>     IdentityFile ~/.ssh/id_ed25519
+>     IdentitiesOnly yes
+>     StrictHostKeyChecking yes
+>     ServerAliveInterval 30
+>     ServerAliveCountMax 3
+>     ConnectTimeout 10
+> # (Dell ยังมี block whizdomlift-gateway-ts ชี้ 100.101.11.89 ใช้ได้เฉพาะตอน Tailscale ทำงาน)
+> ```
+>
+> **หลักฐานว่าใช้ได้จริง (12 ธ.ค. 2026)**
+> - Dell → Gateway: `ssh -o BatchMode=yes whizdomlift-gateway "hostname; whoami"` → `Whizdonlift-Gateway` / `whizdonlift-gat\administrator` exit 0
+>   · ปิด pubkey แล้วลอง password/keyboard-interactive → `Permission denied (publickey)` exit 255 (Dell รายงาน 23:01:30–23:01:32)
+>   · ยืนยันจากฝั่ง Gateway ใน event log `OpenSSH/Operational` ✔:
+>   `23:01:30 Accepted publickey for administrator from 192.168.1.100 port 53489 ssh2: ED25519 SHA256:4uDBZttxTrtwgNpOpVRq+NrKTdj58fD9lVdVvETJkdU`
+>   และ `23:01:32 Connection closed by authenticating user administrator 192.168.1.100 port 53490 [preauth]`
+> - Gateway → Dell ✔ (23:03:03): `ssh -o BatchMode=yes whizdomlift-dell "hostname; whoami"` → `WhizdomLift` / `whizdomlift\apisi` exit 0
+>   · ปิด pubkey → `apisi@192.168.1.100: Permission denied (publickey).` exit 255
+> - host key ฝั่ง Gateway อ่านจาก sshd ที่รันอยู่ (23:00) ยังเป็น `SHA256:4VywbmaH56cxa40vY8Gq/4amxlwvjTWtcKxbw4fKT+M` ตัวเดิม
+> - ssh client ทั้งสองทางขึ้นคำเตือน *"connection is not using a post-quantum key exchange algorithm"* — แค่คำเตือน
+>   ไม่ได้ทำให้ล้ม · หายได้เมื่ออัปเกรด sshd ของเครื่องปลายทาง (Gateway ยังเป็น OpenSSH 7.7)
+>
+> **⚠️ ข้อจำกัดที่เจ้าของรับทราบแล้ว**
+> - บน Gateway สาย Ethernet 4 กับ Wi-Fi ของอาคารใช้ `192.168.1.0/24` ชุดเดียวกัน แต่เป็นคนละเครือข่าย ⇒ ต้องใส่ `-AllowSharedSubnet`
+>   และสคริปต์พิสูจน์ขาด้วย ARP: Dell ต้องตอบบน interface ของ `-LanLocal` · **ทางแก้ถาวรคือให้สายนี้มี subnet ของตัวเอง**
+>   (ต้องใช้สิทธิ์ admin ทั้งสองเครื่อง และเป็นการตัดสินใจของเจ้าของ)
+> - บนสาย Ethernet นี้มีอุปกรณ์อื่นนอกจาก Dell ด้วย ⇒ **IP ไม่ใช่ตัวตน key คือตัวตน** · ทุกชั้นผูก IP ไว้เพื่อลดพื้นที่
+>   แต่ตัวที่กันเครื่องปลอมคือ host key ที่ปักไว้ (`StrictHostKeyChecking yes`) และ key ขาออกที่ผูก `from=`
+> - ตรวจสถานะฝั่ง Gateway (ไม่แก้อะไร): `scripts\setup_ssh_tailscale.ps1 -Check -LanPeer 192.168.1.100 -LanLocal 192.168.1.99 -AllowSharedSubnet`
+>   — ต้อง elevated ถึงจะอ่าน firewall ได้ · ถ้ารันโดยไม่ใส่ `-LanPeer` สคริปต์ไม่แตะ rule LAN ที่มีอยู่
+
+## การตั้งค่าเดิมทาง Tailscale — 11 ธ.ค. 2026
 
 เจ้าของสั่ง: ให้สองเครื่อง SSH หากันได้ทั้งสองทาง ด้วย key เท่านั้น (ไม่ใช้รหัสผ่าน) และวิ่งบน Tailscale เท่านั้น
 ทำร่วมกันสองฝั่ง: session บนเครื่อง Dell ทำฝั่ง Dell, session บน Gateway ทำฝั่ง Gateway
