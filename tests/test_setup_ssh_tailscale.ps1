@@ -353,21 +353,23 @@ function Remove-NetNeighbor {
                                        NoPrompt = ($PSBoundParameters.ContainsKey('Confirm') -and -not $PSBoundParameters['Confirm']) }
     if ($script:removeMode -eq 'throw') { throw 'Access is denied.' }
     if ($script:removeMode -eq 'error') { Write-Error -Message 'Access is denied.' -Category PermissionDenied; return }
-    $hit = @($script:nb | Where-Object { $ifIndexOf[[string] $_.InterfaceAlias] -eq $InterfaceIndex -and $states -contains [string] $_.State })
+    $hit = @($script:nb | Where-Object { (NbIp $_) -eq [string] $IPAddress -and $ifIndexOf[[string] $_.InterfaceAlias] -eq $InterfaceIndex -and $states -contains [string] $_.State })
     if (-not $hit.Count) { Write-Error -Message 'No matching MSFT_NetNeighbor objects found' -Category ObjectNotFound; return }
     $script:nb = @($script:nb | Where-Object { $hit -notcontains $_ })
     if ($PassThru) { $hit }
 }
 function Invoke-Native([string] $exe, [string[]] $arguments) {
     $script:log += [pscustomobject] @{ Cmd = 'ping'; Args = ($arguments -join ' ') }
-    $src = $arguments[[array]::IndexOf($arguments, '-S') + 1]
+    $src = $arguments[[array]::IndexOf($arguments, '-S') + 1]; $dst = $arguments[-1]
     $srcLeg = if ($src -eq $L) { $E } elseif ($src -eq $WL) { $W } else { '' }
-    if ($script:peerUp -and $srcLeg -eq $script:peerLeg) {      # a fresh ARP answer on the leg the peer is plugged into
-        $script:nb = @(@($script:nb | Where-Object { [string] $_.InterfaceAlias -ne $srcLeg }) + @(Nb $srcLeg 'D0-00-00-00-00-01' 'Reachable'))
+    if ($script:peerUp -and $script:upPeers -contains $dst -and $srcLeg -eq $script:peerLeg) {   # a fresh ARP answer from that peer only
+        $fresh = Nb $srcLeg 'D0-00-00-00-00-01' 'Reachable'; $fresh | Add-Member IPAddress $dst
+        $script:nb = @(@($script:nb | Where-Object { -not ((NbIp $_) -eq $dst -and [string] $_.InterfaceAlias -eq $srcLeg) }) + @($fresh))
     }
     return @{ Code = 0; Out = '' }
 }
-function Get-NetNeighbor { [CmdletBinding()] param($IPAddress, $AddressFamily) $script:polls++; return @($script:nb) }
+function NbIp($n) { if ($n.PSObject.Properties['IPAddress']) { [string] $n.IPAddress } else { $P } }   # entries without one are the peer's
+function Get-NetNeighbor { [CmdletBinding()] param($IPAddress, $AddressFamily) $script:polls++; return @($script:nb | Where-Object { (NbIp $_) -eq [string] $IPAddress }) }
 function Start-Sleep {
     param([int] $Milliseconds)
     $script:sleeps++; $script:slept += $Milliseconds
@@ -375,8 +377,8 @@ function Start-Sleep {
         $script:nb = @($script:nb | ForEach-Object { if ($_.State -eq 'Stale') { Nb $_.InterfaceAlias $_.LinkLayerAddress 'Reachable' } else { $_ } })
     }
 }
-function Reset-Net($entries, [bool] $up = $true, [string] $leg = $E, [int] $revalidateAfter = 0, [string] $removeMode = 'normal') {
-    $script:nb = @($entries); $script:peerUp = $up; $script:peerLeg = $leg; $script:revalidateAfter = $revalidateAfter
+function Reset-Net($entries, [bool] $up = $true, [string] $leg = $E, [int] $revalidateAfter = 0, [string] $removeMode = 'normal', $upPeers = @($P, '192.0.2.11')) {
+    $script:nb = @($entries); $script:peerUp = $up; $script:peerLeg = $leg; $script:revalidateAfter = $revalidateAfter; $script:upPeers = @($upPeers)
     $script:removeMode = $removeMode; $script:log = @(); $script:sleeps = 0; $script:polls = 0; $script:slept = 0
 }
 function Leg([string] $alias = $E, [string] $local = $L, [switch] $Flush) { Confirm-LanLeg -PeerIp $P -Alias $alias -IfIndex $ifIndexOf[$alias] -LocalIp $local -Flush:$Flush -Polls 6 -WaitMs 0 }
@@ -558,6 +560,7 @@ ok ($e63.Length -eq 63 -and $e64.Length -eq 64 -and $h63.Length -eq 63 -and $h64
 ok (Test-FromAdmits $e63 $P) 'a 63-character padded network is still a network: admits'
 ok (-not (Test-FromAdmits $e64 $P)) 'at 64 characters it is plain text: no match'
 ok (Test-FromAdmits "!$e64,$P" $P) '...so negating it refuses nobody (64 counted after the !)'
+ok (-not (Test-FromAdmits "!$e63,$P" $P)) 'a 63-character network behind ! (64 with it) is still a network and refuses'
 ok (-not (Test-FromAdmits "$h63,$P" $P)) 'host bits set at 63 characters void the list'
 ok (Test-FromAdmits "$h64,$P" $P) '...at 64 characters it is text and the list stays valid'
 foreach ($c in @(@('192.0.2.?', $false), @('?.0.2.10', $false), @('192.0.2.10?', $false), @('192.0.2.1??', $false), @('19?.0.2.1?', $true),
@@ -571,11 +574,15 @@ foreach ($c in @(@('192.0.2.1?', $true), @('192.0.2.1', $false), @('*', $true), 
 }
 ok (Test-SshdWildcard 'Host-A' 'host-?') 'wildcards compare case-insensitively (sshd lowercases host names)'
 $sw = [Diagnostics.Stopwatch]::StartNew(); $res = Test-FromAdmits (('*' * 25) + '5') $P; $sw.Stop()
-ok (-not $res -and $sw.Elapsed.TotalSeconds -lt 3) 'a run of * does not backtrack for hours (it is one *)' ("{0:0.00} s" -f $sw.Elapsed.TotalSeconds)
-$threw = $false; try { $null = Test-SshdWildcard $P (('*' * 25) + '5') } catch { $threw = $true }
-ok (-not $threw) '...because the run is collapsed, not because the 1 s limit cut it off'
-$sw = [Diagnostics.Stopwatch]::StartNew(); $res = Test-FromAdmits (('*?' * 30) + '5') $P; $sw.Stop()
-ok (-not $res -and $sw.Elapsed.TotalSeconds -lt 3) '...nor does a long *?*? pattern (1 s regex limit, then "not known")' ("{0:0.00} s" -f $sw.Elapsed.TotalSeconds)
+ok (-not $res -and $sw.Elapsed.TotalSeconds -lt 3) 'a run of * is answered at once' ("{0:0.00} s" -f $sw.Elapsed.TotalSeconds)
+ok ((Get-FromElement (('*' * 25) + '5')).Kind -eq 'unknown') '...because a run of * is not modelled (7.7 and 9.5 differ), so it never reaches the regex'
+foreach ($c in @(@('192.0.2.10**', $false), @('192.0.2.10*', $true), @('!1.2.3.4**,192.0.2.10', $false), @('192.0.2.1**', $false))) {
+    ok ((Test-FromAdmits $c[0] $P) -eq $c[1]) "from=`"$($c[0])`" (round 8: '**' is not known) : $($c[1])"
+}
+$sw = [Diagnostics.Stopwatch]::StartNew(); $te = $null
+try { $null = Test-SshdWildcard ('1' * 40) (('*1' * 20) + '5') } catch { $te = $_ }
+$sw.Stop()
+ok ($te -and ($te.Exception.ToString() -match 'RegexMatchTimeout|timed out|time-out') -and $sw.Elapsed.TotalSeconds -lt 5) 'the 1 s regex limit really stops a pathological match (it throws, it does not hang)' ("{0:0.00} s {1}" -f $sw.Elapsed.TotalSeconds, $(if ($te) { $te.Exception.GetType().Name }))
 # non-ASCII digits: no throw anywhere an address is read
 $thaiIp = "192.0.2.1$thaiOne"
 foreach ($c in @(@('ConvertTo-IPv4Number', { $null -eq (ConvertTo-IPv4Number $thaiIp) }), @('Test-CanonicalIPv4', { -not (Test-CanonicalIPv4 $thaiIp) }),
@@ -647,6 +654,19 @@ ok (-not @($o.Bad).Count -and (Cmds) -eq 'remove,ping,remove,ping') 'two peers: 
 Reset-Net @((Nb $W $macW 'Reachable')) -up $false -leg $E
 $res = Leg -Flush
 ok ($res.Problem -match "\(the peer is on 'Wi-Fi 2'\)" -and $res.Problem -match "another device on 'Wi-Fi 2' holds") 'mirror case: the explanation names the other leg in both places' $res.Problem
+# round 8: the neighbour cache is keyed by address - another host's answer is not the peer's
+$other = Nb $E 'AA-00-00-00-00-09' 'Reachable'; $other | Add-Member IPAddress '192.0.2.99'
+Reset-Net @($other) -up $false
+$res = Leg -Flush
+ok ($res.Problem -match 'did not answer ARP' -and @($script:nb | Where-Object { (NbIp $_) -eq '192.0.2.99' }).Count -eq 1) 'another host Reachable on the -LanLocal leg is no proof (and its entry is not dropped)' $res.Problem
+Reset-Net @() -up $true -upPeers @($P)
+$o = Pre $false $true $false -peer "$P,192.0.2.11"
+ok (@($o.Bad | Where-Object { $_ -match '192\.0\.2\.11 did not answer ARP' }).Count -eq 1 -and @($o.Bad).Count -eq 1) 'two peers, the second down: each is checked on its own and only the second is refused' (@($o.Bad) -join ' | ')
+ok (@((Get-KeyLines ($k + ' private key kept in the vault')).Keys).Count -eq 1) 'a comment that says "private key" is not a private key (round 8)'
+ok (@((Get-KeyLines "-----BEGIN OPENSSH PRIVATE KEY-----`nb3BlbnNzaC1rZXk=`n-----END OPENSSH PRIVATE KEY-----").Errors)[0] -match 'PRIVATE key') '...the real armour still is'
+$forgedRec = Format-LanRecord @('203.0.113.50') @($L) @($E)
+$v = Verdict (FwRule $LanRuleName @('203.0.113.50') @($L) @($E) $forgedRec) @{ Peers = @(); Locals = @(); Aliases = @() }
+ok (-not $v.Ok -and (LanLine $v) -match '-> OPEN BEYOND THE TAILNET AND THE LAN PEER \(the peer 203\.0\.113\.50 is not on the link') 'a forged record admitting an off-link host: OPEN, not "not exactly" (round 8)' (LanLine $v)
 # D4: a hand-made rule without a record is NOT EXACTLY, not OPEN (round 6 nit)
 $v = Verdict (FwRule $LanRuleName @($P) @($L) @($E) '') @{ Peers = @(); Locals = @(); Aliases = @() }
 ok (-not $v.Ok -and (LanLine $v) -match '-> NOT EXACTLY THE LAN PEER \(no record') 'no record in the description: NOT EXACTLY, not ready' (LanLine $v)
@@ -657,14 +677,27 @@ $calls = @($scriptAst.FindAll({ param($n) $n -is [Management.Automation.Language
 ok ($calls.Count -eq 1) 'the main section calls Invoke-LanPreflight exactly once'
 function ArgOf([string] $name) {
     $els = $calls[0].CommandElements
-    for ($i = 0; $i -lt $els.Count - 1; $i++) { if ($els[$i] -is [Management.Automation.Language.CommandParameterAst] -and $els[$i].ParameterName -eq $name) { return $els[$i + 1].Extent.Text } }
+    for ($i = 0; $i -lt $els.Count; $i++) {
+        if ($els[$i] -is [Management.Automation.Language.CommandParameterAst] -and $els[$i].ParameterName -eq $name) {
+            $a = if ($els[$i].Argument) { $els[$i].Argument } elseif ($i + 1 -lt $els.Count) { $els[$i + 1] } else { $null }
+            if ($a) { return ($a.Extent.Text -replace '\s+', '') }
+        }
+    }
     return $null
 }
-ok ((ArgOf 'Check') -eq '([bool] $Check)' -and (ArgOf 'Elevated') -eq '([bool] $elevated)' -and (ArgOf 'InSsh') -eq '([bool] ($env:SSH_CONNECTION -or $env:SSH_CLIENT))') '...passing -Check, -Elevated and -InSsh by name from the real values' ("$(ArgOf 'Check') | $(ArgOf 'Elevated') | $(ArgOf 'InSsh')")
-ok ((ArgOf 'LanPeer') -eq '$LanPeer' -and (ArgOf 'LanLocal') -eq '$LanLocal' -and (ArgOf 'AllowSharedSubnet') -eq '([bool] $AllowSharedSubnet)' -and (ArgOf 'TailnetRange') -eq '$TailnetRange') '...and the LAN switches unchanged'
+ok ((ArgOf 'Check') -eq '([bool]$Check)' -and (ArgOf 'Elevated') -eq '([bool]$elevated)' -and (ArgOf 'InSsh') -eq '([bool]($env:SSH_CONNECTION-or$env:SSH_CLIENT))' -and $null -eq (ArgOf 'Polls') -and $null -eq (ArgOf 'WaitMs')) '...passing -Check, -Elevated and -InSsh by name from the real values' ("$(ArgOf 'Check') | $(ArgOf 'Elevated') | $(ArgOf 'InSsh')")
+ok ((ArgOf 'LanPeer') -eq '$LanPeer' -and (ArgOf 'LanLocal') -eq '$LanLocal' -and (ArgOf 'AllowSharedSubnet') -eq '([bool]$AllowSharedSubnet)' -and (ArgOf 'TailnetRange') -eq '$TailnetRange') '...and the LAN switches unchanged'
 $src = $scriptAst.Extent.Text
 $at = $calls[0].Extent.StartOffset
-ok ($src.IndexOf("Write-Host 'NOT ELEVATED - nothing was changed.'") -lt $at -and $src.IndexOf("Write-Host 'This is an SSH session - nothing was changed.") -lt $at) 'an unelevated or in-SSH setup is refused before the preflight pings and waits'
+$ifs = @($scriptAst.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Extent.EndOffset -lt $at })
+function RefusalBefore([string] $cond) {
+    @($ifs | Where-Object { ($_.Clauses[0].Item1.Extent.Text -replace '\s+', ' ') -eq $cond -and $_.Clauses[0].Item2.Extent.Text -match 'exit 1\s*\}\s*$' }).Count -eq 1
+}
+ok ((RefusalBefore '-not $Check -and -not $elevated') -and (RefusalBefore '-not $Check -and ($env:SSH_CONNECTION -or $env:SSH_CLIENT)')) 'an unelevated or in-SSH setup is refused (exit 1) before the preflight pings and waits'
+$stagedCalls = @($scriptAst.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Test-StagedKeysRead' }, $true))
+ok ($stagedCalls.Count -eq 1 -and ($stagedCalls[0].Extent.Text -replace '\s+', ' ') -eq 'Test-StagedKeysRead $r.Keys $fp.Out' -and $src -match [regex]::Escape('elseif ($differ) { $problems += ')) 'step 5 compares each staged file with what ssh-keygen read, and refuses on a difference'
+$summaryFn = @($scriptAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Show-Summary' }, $true))[0]
+ok (@($summaryFn.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Test-FromAdmits' }, $true)).Count -eq 1) 'the summary still checks every key''s from= against the LAN peer'
 ok ($src -match [regex]::Escape("if (`$pre.Dropped) { Write-Host 'REFUSED - no setting was changed")) 'the refusal header claims a dropped entry only from Dropped'
 
 Write-Host ''

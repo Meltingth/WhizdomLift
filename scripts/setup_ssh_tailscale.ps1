@@ -361,9 +361,10 @@ function Get-NeighborLegs($neighbors, [switch] $Confirmed) {
 function Test-SshdWildcard([string] $text, [string] $pattern) {
     # OpenSSH match_pattern: '*' = any run of characters, '?' = one character, everything else literal
     # ('[', ']' and '`' too - PowerShell's -like would read those as wildcard syntax).
-    # A run of '*' is one '*' (same meaning); without that, '**...*5' backtracks for hours (review round 6).
-    # The time limit is a backstop: a timeout throws, and Test-FromAdmits then answers "not known".
-    $rx = '^' + (([regex]::Escape(($pattern -replace '\*+', '*'))) -replace '\\\*', '.*' -replace '\\\?', '.') + '$'
+    # Get-FromElement never passes a run of '*' (7.7 and 9.5 read it differently - review round 8), so every
+    # '.*' here is followed by a fixed character. The time limit is a backstop: a timeout throws, and
+    # Test-FromAdmits then answers "not known".
+    $rx = '^' + (([regex]::Escape($pattern)) -replace '\\\*', '.*' -replace '\\\?', '.') + '$'
     return [regex]::IsMatch($text, $rx, [Text.RegularExpressions.RegexOptions]::IgnoreCase, [TimeSpan]::FromSeconds(1))
 }
 
@@ -388,7 +389,9 @@ function Get-FromElement([string] $pat) {
     $isV4 = Test-CanonicalIPv4 $addr
     $a6 = $null
     $isV6 = ($addr -match '^[0-9A-Fa-f:.]+$') -and $addr.Contains(':') -and [Net.IPAddress]::TryParse($addr, [ref] $a6) -and $a6.AddressFamily -eq 'InterNetworkV6'
-    $isWild = ($addr -match '^[0-9.*?]+$') -and ($addr -match '[*?]')
+    # A run of '*' is not modelled: 7.7's match_pattern skips one '*' and never lets '**' match the empty end
+    # of the address, 9.5 skips the whole run (review round 8) - so the two versions answer differently.
+    $isWild = ($addr -match '^[0-9.*?]+$') -and ($addr -match '[*?]') -and ($addr -notmatch '\*\*')
     if (-not ($isV4 -or $isV6 -or $isWild)) { return @{ Kind = 'unknown' } }
     if ($slash -lt 0) {
         if ($isV4) { return @{ Kind = 'addr4'; Addr = $addr } }
@@ -496,7 +499,7 @@ function Get-UntrustedInterfaces($interfaces) {
 function Get-KeyLines([string] $text) {
     # -> @{ Keys = lines that are clean public keys; Errors = why the others are not }
     $keys = @(); $errors = @()
-    if ($text -match 'PRIVATE KEY') {
+    if ($text -cmatch '(?m)^[ \t]*-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----') {    # the armour, not a comment saying 'private key'
         return @{ Keys = @(); Errors = @('this is a PRIVATE key - stage only the .pub file, never the private key') }
     }
     foreach ($raw in ($text -split "\r?\n")) {
@@ -582,7 +585,7 @@ $NeighborFlushStates = @('Unreachable', 'Incomplete', 'Probe', 'Delay', 'Stale',
 
 function Test-FlushNeighbor([bool] $check, [bool] $elevated, [bool] $inSsh) {
     # Only the setup proper drops a cache entry: -Check changes nothing, and a setup run inside an SSH
-    # session is refused later with "nothing was changed" - so it must not change anything before that.
+    # session is refused (main does that before the preflight; this guard stays for any other caller).
     return ((-not $check) -and $elevated -and (-not $inSsh))
 }
 
@@ -775,7 +778,7 @@ function Get-FirewallVerdict([string] $range, $lanWant = @{}) {
         if ($lan -and $verdict -eq 'open') {
             $why = if ($weak.Count) { 'a weak-host/forwarding interface exists' } else { Get-LanRuleProblem $af.RemoteAddress $af.LocalAddress $lan }
             # Who it admits decides the label: other sources -> open; only a binding/record/link mismatch -> not exact.
-            $wide = $weak.Count -or ($why -match '^(its addresses are not single|it admits |it is scoped to local |it is for )')
+            $wide = $weak.Count -or ($why -match '^(its addresses are not single|it admits |it is scoped to local |it is for |the peer .* is not on the link)')
             $how = $(if ($wide) { 'OPEN BEYOND THE TAILNET AND THE LAN PEER' } else { 'NOT EXACTLY THE LAN PEER' }) + " ($why)"
         }
         $lines += ('rule {0} [{1}] profile={2} remote={3} local={4}{5} -> {6}' -f $r.Name, $r.DisplayName, $r.Profile,
