@@ -1,0 +1,85 @@
+﻿**********************
+Windows PowerShell transcript start
+Start time: 20261212225749
+Username: WHIZDONLIFT-GAT\Administrator
+RunAs User: WHIZDONLIFT-GAT\Administrator
+Configuration Name: 
+Machine: WHIZDONLIFT-GAT (Microsoft Windows NT 10.0.19045.0)
+Host Application: C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\WhizdomLift\scripts\setup_ssh_tailscale.ps1 -LanPeer 192.168.1.100 -LanLocal 192.168.1.99 -AllowSharedSubnet
+Process ID: 7880
+PSVersion: 5.1.19041.4648
+PSEdition: Desktop
+PSCompatibleVersions: 1.0, 2.0, 3.0, 4.0, 5.0, 5.1.19041.4648
+BuildVersion: 10.0.19041.4648
+CLRVersion: 4.0.30319.42000
+WSManStackVersion: 3.0
+PSRemotingProtocolVersion: 2.3
+SerializationVersion: 1.1.0.1
+**********************
+elevated as WHIZDONLIFT-GAT\Administrator on WHIZDONLIFT-GAT; tailnet range 100.64.0.0/10; keys from C:\Users\Administrator\.ssh\peers
+LAN peer 192.168.1.100 -> this machine 192.168.1.99 on Ethernet 4 (rule WhizdomLift-SSH-In-LAN)
+WARNING: -LanLocal 192.168.1.99/24 on 'Ethernet 4' overlaps Wi-Fi 2 (192.168.1.102/24) - accepted by -AllowSharedSubnet; a subnet of its own for the link is still the fix
+
+== 1. OpenSSH Server
+already installed: C:\WINDOWS\System32\OpenSSH\sshd.exe
+
+== 2. Firewall: TCP 22 from 100.64.0.0/10 and the LAN peer only
+narrowed the existing rule OpenSSH-Server-In-TCP to remote 100.64.0.0/10
+created WhizdomLift-SSH-In-LAN: TCP 22 from 192.168.1.100 to 192.168.1.99 on Ethernet 4 only
+    profile Domain: enabled=True, default inbound=Block
+    profile Private: enabled=True, default inbound=Block
+    profile Public: enabled=True, default inbound=Block
+    rule OpenSSH-Server-In-TCP [OpenSSH SSH Server (sshd)] profile=Any remote=100.64.0.0/255.192.0.0 local=Any -> remote inside the tailnet
+    rule WhizdomLift-SSH-In-LAN [WhizdomLift SSH from the LAN peer (sshd)] profile=Any remote=192.168.1.100 local=192.168.1.99 interface=Ethernet 4 -> exactly the LAN peer
+    (31 rule(s) open on TCP 22 by port and program are scoped to an app package - they cannot apply to sshd)
+
+== 3. Host keys and C:\ProgramData\ssh
+host keys already exist
+
+== 4. sshd_config: keys only
+the managed block is already in place
+sshd -t: the configuration is valid
+DefaultShell = C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe
+
+== 5. Authorized keys
+staged dell.pub: 256 SHA256:4uDBZttxTrtwgNpOpVRq+NrKTdj58fD9lVdVvETJkdU apisi@whizdomlift-dell-platform-server-2026-12-11 (ED25519)
+1 key(s) in C:\ProgramData\ssh\administrators_authorized_keys (1 kept, 1 staged); ACL set to Administrators + SYSTEM
+
+== 6. Service
+restarted sshd
+
+== Summary - read back from the machine
+sshd.exe installed:      True
+service sshd:            Running, start Automatic
+listening on TCP 22:     ::, 0.0.0.0 by sshd
+firewall:
+    profile Domain: enabled=True, default inbound=Block
+    profile Private: enabled=True, default inbound=Block
+    profile Public: enabled=True, default inbound=Block
+    rule OpenSSH-Server-In-TCP [OpenSSH SSH Server (sshd)] profile=Any remote=100.64.0.0/255.192.0.0 local=Any -> remote inside the tailnet
+    rule WhizdomLift-SSH-In-LAN [WhizdomLift SSH from the LAN peer (sshd)] profile=Any remote=192.168.1.100 local=192.168.1.99 interface=Ethernet 4 -> exactly the LAN peer
+    (31 rule(s) open on TCP 22 by port and program are scoped to an app package - they cannot apply to sshd)
+sshd_config block first: True
+effective pubkeyauthentication     yes
+effective passwordauthentication   no
+effective authenticationmethods    publickey
+effective permitemptypasswords     no
+effective allowtcpforwarding       no
+DefaultShell:            C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe
+authorized keys ACL:     Administrators + SYSTEM only (owner BUILTIN\Administrators; S-1-5-18, S-1-5-32-544)
+authorized keys:         1
+    256 SHA256:4uDBZttxTrtwgNpOpVRq+NrKTdj58fD9lVdVvETJkdU apisi@whizdomlift-dell-platform-server-2026-12-11 (ED25519)
+    pinned from=100.91.122.61,192.168.1.100: ...ARPFzQQDG57Z
+host key fingerprints (send these to the peer to compare before it connects):
+    1024 SHA256:7aPHY/0y5Mha/4KJIRs/9BZZ7T7vulwkgSeZHYJbEHU nt authority\system@Whizdonlift-Gateway (DSA)
+    256 SHA256:Nifv/ny3WtHSHyWGHrB79ppInC9tk95E4ldSjkR0itw nt authority\system@Whizdonlift-Gateway (ECDSA)
+    256 SHA256:4VywbmaH56cxa40vY8Gq/4amxlwvjTWtcKxbw4fKT+M nt authority\system@Whizdonlift-Gateway (ED25519)
+    3072 SHA256:euJAePuE4iLGW00vywKYNbqhOTUGpfLVDr087Scr2tc nt authority\system@Whizdonlift-Gateway (RSA)
+
+READY: key-only sshd, reachable from the tailnet and the LAN peer (from 192.168.1.100 to 192.168.1.99 on Ethernet 4) only, with the keys above authorized.
+
+transcript: D:\WhizdomLift\docs\ops\ssh_setup_20261212_225745.txt
+**********************
+Windows PowerShell transcript end
+End time: 20261212225804
+**********************
