@@ -49,6 +49,14 @@ $ErrorActionPreference = 'Stop'
 
 function Test-Ipv4([string] $s) { return ($s -match '^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}$') }
 
+function Invoke-Native([string] $exe, [string[]] $arguments) {
+    # Native tools such as nslookup print normal output on stderr; under -ErrorAction Stop PowerShell
+    # turns that into a terminating error (it did, and hid the verdict). Return the text, never throw.
+    $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { return ((& $exe @arguments 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { $_ } } | Out-String)) }
+    finally { $ErrorActionPreference = $prev }
+}
+
 $targetList = @($Targets -split '[,\s]+' | Where-Object { $_ })
 $problems = @()
 foreach ($a in @($Peer, $Local) + $targetList) { if (-not (Test-Ipv4 $a)) { $problems += "not a plain IPv4 address: '$a'" } }
@@ -75,7 +83,7 @@ foreach ($t in $targetList) {
     $have = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix "$t/32" -ErrorAction SilentlyContinue)
     if ($have.Count) { Write-Host "REFUSED - nothing was changed: a route for $t/32 already exists; this script only adds and removes its own."; exit 1 }
 }
-$null = & ping.exe -n 1 -w 1000 -S $Local $Peer
+$null = Invoke-Native 'ping.exe' @('-n', '1', '-w', '1000', '-S', $Local, $Peer)
 $arp = @(Get-NetNeighbor -IPAddress $Peer -InterfaceIndex $idx -ErrorAction SilentlyContinue | Where-Object { $_.State -in 'Reachable', 'Stale', 'Permanent' })
 if (-not $arp.Count) { Write-Host "REFUSED - nothing was changed: $Peer does not answer on '$alias' ($Local). Is the cable in and the Dell on?"; exit 1 }
 
@@ -91,22 +99,27 @@ try {
     foreach ($t in $targetList) {
         Write-Host ''
         Write-Host "== $t"
-        $ping = (& ping.exe -S $Local -n 3 -w 2000 $t 2>&1 | Out-String)
+        $ping = Invoke-Native 'ping.exe' @('-S', $Local, '-n', '3', '-w', '2000', $t)
         $got = 0; if ($ping -match 'Received = (\d+)') { $got = [int] $Matches[1] }
-        $ttl1 = (& ping.exe -S $Local -i 1 -n 1 -w 2000 $t 2>&1 | Out-String)
+        $ttl1 = Invoke-Native 'ping.exe' @('-S', $Local, '-i', '1', '-n', '1', '-w', '2000', $t)
         $hop = ''; if ($ttl1 -match 'Reply from ([0-9.]+): TTL expired') { $hop = $Matches[1] }
-        $code = (& curl.exe -s -o NUL -w '%{http_code}' --interface $Local --connect-timeout 8 --max-time 12 "http://$t/" 2>&1 | Out-String).Trim()
-        $http = ($code -match '^[1-5][0-9][0-9]$')
+        # http first, then https: some addresses (8.8.8.8) answer only on 443
+        $code = ''; $scheme = ''
+        foreach ($sch in 'http', 'https') {
+            $code = (Invoke-Native 'curl.exe' @('-s', '-o', 'NUL', '-w', '%{http_code}', '--interface', $Local, '--connect-timeout', '8', '--max-time', '12', "${sch}://$t/")).Trim()
+            if ($code -match '^[1-5][0-9][0-9]$') { $scheme = $sch; break }
+        }
+        $http = [bool] $scheme
         Write-Host ("ping from {0}: {1}/3 replies" -f $Local, $got)
         Write-Host ("TTL-1 probe answered by: {0}  (the Dell is {1})" -f $(if ($hop) { $hop } else { 'nobody' }), $Peer)
-        Write-Host ("HTTP GET http://{0}/ : {1}" -f $t, $(if ($http) { "status $code" } else { "no answer ($code)" }))
+        Write-Host ("HTTP GET {0}://{1}/ : {2}" -f $(if ($scheme) { $scheme } else { 'http(s)' }), $t, $(if ($http) { "status $code" } else { "no answer ($code)" }))
         $results += [pscustomobject] @{ Target = $t; Replies = $got; Hop = $hop; Http = $http }
     }
 
     Write-Host ''
-    Write-Host "== DNS through the Dell ($Peer:53)"
+    Write-Host "== DNS through the Dell (${Peer}:53)"
     $dnsOk = $false
-    $ns = (& nslookup.exe www.example.com $Peer 2>&1 | Out-String)
+    $ns = Invoke-Native 'nslookup.exe' @('www.example.com', $Peer)
     if ($ns -match 'Name:\s+\S+' -and $ns -match 'Address(es)?:\s+[0-9]') { $dnsOk = $true }
     Write-Host ('www.example.com via {0}: {1}' -f $Peer, $(if ($dnsOk) { 'resolved' } else { 'NOT resolved' }))
 }
