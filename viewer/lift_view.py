@@ -1,0 +1,136 @@
+"""Live lift board: a small local page over lift_now.status(). Read-only.
+
+    python lift_view.py            # then open http://127.0.0.1:8765
+
+Serves only 127.0.0.1. Reads the capture logs the way lift_now does (no serial
+port, no process table) and recomputes at most every EVERY_S seconds, and only
+while somebody is looking (each page poll asks for it).
+"""
+import json
+import os
+import re
+import sys
+import threading
+import time
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = "D:/WhizdomLift"
+sys.path.insert(0, ROOT)
+os.chdir(ROOT)                                    # lift_now reads relative paths
+import lift_now as ln                             # noqa: E402
+from lift_decode import SERVICE_LIFTS, TOP_CODE, floor_label   # noqa: E402
+
+HOST, PORT = "127.0.0.1", 8765
+LIFTS = [1, 2, 3, 5]
+EVERY_S = 2.0
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def top_code(n):
+    return TOP_CODE["service"] if n in SERVICE_LIFTS else TOP_CODE["passenger"]
+
+
+def ticks(n):
+    """(code, label) for B1, 1 and every fifth floor, as this lift names them."""
+    out, seen = [], set()
+    for code in range(1, top_code(n) + 1):
+        lab = floor_label(code, n)
+        if not lab:
+            continue
+        for x in re.findall(r"B1|\d+", lab):
+            if (x in ("B1", "1", "44") or int(x) % 5 == 0) and x not in seen:
+                seen.add(x)
+                out.append((code, ("~" if lab.startswith("~") else "") + x))
+                break
+    return out
+
+
+TICKS = {n: ticks(n) for n in LIFTS}
+_lock = threading.Lock()
+_cache = {"t": 0.0, "body": b"{}"}
+
+
+REFRESH_S = 10.0                                  # recompute a quiet lift at least this often
+AGES = ("for_s", "last_heard_age_s", "as_of_age_s", "last_line_age_s")
+_per_lift = {}                                    # n -> (log size, computed at, result)
+
+
+def one(n, now):
+    """status() for one lift, recomputed only when its log grew or REFRESH_S passed.
+
+    In between, the age fields are advanced by the time since it was computed,
+    so a parked lift's "for" keeps counting without re-reading the log."""
+    try:
+        size = os.path.getsize("capture_lift_%d.log" % n)
+    except OSError:
+        size = -1
+    t = time.time()
+    hit = _per_lift.get(n)
+    if hit and hit[0] == size and t - hit[1] < REFRESH_S:
+        r = dict(hit[2])
+        for k in AGES:
+            if r.get(k) is not None:
+                r[k] = round(r[k] + (t - hit[1]), 1)
+        return r, False
+    try:
+        r = ln.status(n, quick=True, now=now, tail_bytes=1 << 20, stops=6)
+    except Exception as e:                         # show it, keep serving
+        r = {"lift": n, "live": False, "problems": ["error: %r" % e]}
+    r["top"] = top_code(n)
+    r["ticks"] = TICKS[n]
+    code = r.get("code")
+    if code and not r.get("floor") and 1 < code < r["top"]:
+        # a pass-through level (codes 4, 9, 11 on lifts 1-3): name the floors either side
+        lo, hi = floor_label(code - 1, n), floor_label(code + 1, n)
+        if lo and hi:
+            r["floor"] = "%s–%s" % (lo.split("/")[-1], hi.lstrip("~").split("/")[0])
+    _per_lift[n] = (size, t, r)
+    return r, True
+
+
+def snapshot():
+    now = datetime.now()
+    t0 = time.time()
+    lifts, read = [], 0
+    for n in LIFTS:
+        r, fresh = one(n, now)
+        read += fresh
+        lifts.append(r)
+    return {"now": ln.stamp(now), "took_s": round(time.time() - t0, 2), "read": read,
+            "lifts": lifts}
+
+
+def current():
+    with _lock:
+        if time.time() - _cache["t"] >= EVERY_S:
+            _cache["body"] = json.dumps(snapshot()).encode("utf-8")
+            _cache["t"] = time.time()
+        return _cache["body"]
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, body, ctype):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path.startswith("/api/now"):
+            self._send(current(), "application/json; charset=utf-8")
+        elif self.path in ("/", "/index.html"):
+            with open(os.path.join(HERE, "board.html"), "rb") as fh:
+                self._send(fh.read(), "text/html; charset=utf-8")
+        else:
+            self.send_error(404)
+
+    def log_message(self, *args):                  # keep the console quiet
+        pass
+
+
+if __name__ == "__main__":
+    print("lift board on http://%s:%d" % (HOST, PORT), flush=True)
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
