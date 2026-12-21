@@ -23,6 +23,21 @@ Branch: `feat/viewer-st-age` (worktree `D:\WhizdomLift-wt\viewer-st-age`).
 Both files were copied unchanged into the branch as the baseline (`b7c9b01`). The next commit
 is the diff.
 
+> ⚠️ **The running process may not be exactly this file.**
+> - The live `/api/now` sends `"lift": "1"` (a string). The scratchpad `lift_view.py` with the
+>   current `lift_now.py` (which sets `out["lift"] = n`, since `9280c99`) produces `1` (an
+>   integer). That is true for both the simulated logs and a read-only call of
+>   `lift_now.status(1, quick=True)` on this machine.
+> - Everything else matches the scratchpad file: the HTTP server header, the key order, the
+>   `/index.html` page and the 404 for other paths.
+> - Its source cannot be read from this account: the process path and modules are not
+>   readable, and `C:\Windows\Temp` is denied. No other `.py` file serving `/api/now` or port
+>   8765 was found where this account can look.
+> - ⇒ **Before installing, the owner (or whoever started it on 15 Dec) must confirm which
+>   file the running Viewer is.** Installing over the scratchpad copy as it is would turn
+>   `"lift"` from `"1"` into `1` for the HUD, which would break "keep existing values". This
+>   branch does not change the type, because the real code is unknown.
+
 ## 2. What changed (only the Viewer)
 
 | File | Change |
@@ -150,11 +165,14 @@ These are the relevant fields from it (no real lift data):
 }
 ```
 
-`lift` stays a string (`"1"`) as the running Viewer already sends it. JSON writes 90.000 as
+Here `lift` is an integer, because that is what this code and the current `lift_now.py`
+give. The running Viewer sends a string (see the warning in §1). JSON writes 90.000 as
 `90.0`; the value is the same number.
 
 ## 6. Limits found
 
+0. **The running Viewer's source is not confirmed** (§1): the live `"lift"` is a string, but
+   this code gives an integer. Install only after the real file is known.
 1. **The Dell cannot reach this endpoint as it runs today.** The Viewer listens on
    `127.0.0.1` only. Opening it to the LAN would be a new port, which this round forbids.
    How the HUD on .100 reads `/api/now` needs a decision: a proxy or tunnel, or listening on
