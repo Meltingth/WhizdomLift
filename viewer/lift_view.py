@@ -11,6 +11,11 @@ st_sampled_at (UTC, the instant of "now"), and per lift last_valid_st_at,
 last_valid_st_age_s and st_freshness (VALID < 90 s <= STALE, UNKNOWN when the
 time cannot be proven). Everything else is unchanged.
 
+The ST time is the PC time log_lift.py stamped on the newest data row that passed
+its checks; it says when a valid ST was logged, not where the car physically is.
+Cache ages run on the monotonic clock, and a system clock change drops both cache
+layers.
+
 LIFT_VIEW_ROOT points it at another folder of capture logs (the tests use it).
 """
 import json
@@ -23,14 +28,25 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.environ.get("LIFT_VIEW_ROOT", "D:/WhizdomLift")
-CODE = os.environ.get("LIFT_VIEW_CODE", ROOT)     # where lift_now / lift_decode live
+CODE = os.environ.get("LIFT_VIEW_CODE", ROOT)     # where lift_now / lift_decode live (as before: ROOT)
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, CODE)
-sys.path.insert(0, HERE)
+sys.path.insert(0, CODE)                          # the same import order as before this change
 os.chdir(ROOT)                                    # lift_now reads relative paths
 import lift_now as ln                             # noqa: E402
-import st_age                                     # noqa: E402
 from lift_decode import SERVICE_LIFTS, TOP_CODE, floor_label   # noqa: E402
+
+
+def _load_st_age():
+    # st_age.py is loaded from this file's own folder by path, so adding it changes
+    # nothing in sys.path: lift_now / lift_decode resolve exactly as before.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("st_age", os.path.join(HERE, "st_age.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+st_age = _load_st_age()
 
 HOST, PORT = "127.0.0.1", 8765
 LIFTS = [1, 2, 3, 5]
@@ -58,7 +74,31 @@ def ticks(n):
 
 TICKS = {n: ticks(n) for n in LIFTS}
 _lock = threading.Lock()
-_cache = {"t": 0.0, "body": b"{}"}
+_cache = {"t": None, "body": b"{}"}               # t: monotonic time the body was built
+
+
+def mono():
+    return time.monotonic()
+
+
+def wall():
+    return time.time()
+
+
+JUMP_S = 2.0                                      # wall clock moving this much more/less than the monotonic one
+_clock = {"wall": None, "mono": None}
+
+
+def clock_jumped():
+    """True when the system clock was set since the last check (wall time moved
+    differently from monotonic time). Cached values made before that cannot be
+    trusted against the new clock, so both cache layers are dropped."""
+    w, m = wall(), mono()
+    last_w, last_m = _clock["wall"], _clock["mono"]
+    _clock["wall"], _clock["mono"] = w, m
+    if last_w is None:
+        return False
+    return abs((w - last_w) - (m - last_m)) > JUMP_S
 
 
 REFRESH_S = 10.0                                  # recompute a quiet lift at least this often
@@ -75,7 +115,7 @@ def one(n, now):
         size = os.path.getsize("capture_lift_%d.log" % n)
     except OSError:
         size = -1
-    t = time.time()
+    t = mono()                                    # cache age on the monotonic clock
     hit = _per_lift.get(n)
     if hit and hit[0] == size and t - hit[1] < REFRESH_S:
         r = dict(hit[2])
@@ -99,12 +139,12 @@ def one(n, now):
     return r, True
 
 
-_st = st_age.Tracker(ROOT)
+_st = st_age.Tracker(ROOT, lifts=LIFTS, step_bytes=256 << 10)
 _st_why = {}
 
 
 def clock_ms():
-    return int(time.time() * 1000)
+    return int(wall() * 1000)
 
 
 def snapshot():
@@ -113,7 +153,7 @@ def snapshot():
     # lift's ST age is measured against it.
     sample_ms = clock_ms()
     now = datetime.fromtimestamp(sample_ms // 1000).replace(microsecond=sample_ms % 1000 * 1000)
-    t0 = time.time()
+    t0 = mono()
     lifts, read = [], 0
     for n in LIFTS:
         r, fresh = one(n, now)
@@ -130,14 +170,18 @@ def snapshot():
                     pass
         lifts.append(r)
     return {"now": ln.stamp(now), "st_sampled_at": st_age.iso_utc(sample_ms),
-            "took_s": round(time.time() - t0, 2), "read": read, "lifts": lifts}
+            "took_s": round(mono() - t0, 2), "read": read, "lifts": lifts}
 
 
 def current():
     with _lock:
-        if time.time() - _cache["t"] >= EVERY_S:
-            _cache["body"] = json.dumps(snapshot()).encode("utf-8")
-            _cache["t"] = time.time()
+        if clock_jumped():
+            _cache["t"] = None
+            _per_lift.clear()
+        if _cache["t"] is None or mono() - _cache["t"] >= EVERY_S:
+            with _st.hold():                      # the ST reader pauses while the report is built
+                _cache["body"] = json.dumps(snapshot()).encode("utf-8")
+            _cache["t"] = mono()
         return _cache["body"]
 
 
