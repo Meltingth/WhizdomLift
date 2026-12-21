@@ -27,6 +27,15 @@
    "for_s": 90.0,
    "safety_closed": true,
    "stops": [],
+   "gaps": [
+    {
+     "from": "2026-12-21 15:00:00",
+     "to": "2026-12-21 15:58:30",
+     "secs": 3511,
+     "from_at_least": false,
+     "why": "silent"
+    }
+   ],
    "top": 46,
    "ticks": [
     [
@@ -101,6 +110,15 @@
    "for_s": 90.0,
    "safety_closed": true,
    "stops": [],
+   "gaps": [
+    {
+     "from": "2026-12-21 15:00:00",
+     "to": "2026-12-21 15:58:30",
+     "secs": 3510,
+     "from_at_least": false,
+     "why": "silent"
+    }
+   ],
    "top": 46,
    "ticks": [
     [
@@ -156,25 +174,16 @@
    "lift": 3,
    "verdict": null,
    "verdict_notes": [],
-   "live": true,
-   "problems": [],
+   "live": false,
+   "problems": [
+    "no position received yet in this session"
+   ],
    "session_started": "2026-12-21 15:00:00",
-   "last_line": "2026-12-21 15:59:00",
-   "last_line_age_s": 60.5,
-   "last_heard": "2026-12-21 15:59:00",
-   "last_heard_age_s": 60.5,
+   "last_line": "2026-12-21 16:00:00",
+   "last_line_age_s": 0.5,
+   "last_heard": "2026-12-21 16:00:00",
+   "last_heard_age_s": 0.5,
    "hearing": true,
-   "code": 2,
-   "floor": "1",
-   "running": false,
-   "direction": null,
-   "since": "2026-12-21 15:59:00",
-   "since_at_least": true,
-   "as_of": "2026-12-21 16:00:00",
-   "as_of_age_s": 0.0,
-   "for_s": 60.5,
-   "safety_closed": true,
-   "stops": [],
    "top": 46,
    "ticks": [
     [
@@ -249,6 +258,15 @@
    "for_s": 0.5,
    "safety_closed": true,
    "stops": [],
+   "gaps": [
+    {
+     "from": "2026-12-21 15:00:00",
+     "to": "2026-12-21 16:00:00",
+     "secs": 3600,
+     "from_at_least": false,
+     "why": "silent"
+    }
+   ],
    "top": 47,
    "ticks": [
     [

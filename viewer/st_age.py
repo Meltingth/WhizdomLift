@@ -180,8 +180,9 @@ def find_header(path, size, budget=READ_BUDGET):
     """(offset of the newest session header line, its bytes) within budget, else (None, None)."""
     with open(path, "rb") as fh:
         end, carry = size, b""
-        while end > 0 and size - end < budget:
-            start = max(0, end - CHUNK)
+        floor = max(0, size - budget - 1)               # one byte more: the newline before a header at the edge
+        while end > floor:
+            start = max(floor, end - CHUNK)
             fh.seek(start)
             buf = fh.read(end - start) + carry
             i = buf.rfind(HEADER_BYTES)
@@ -235,7 +236,7 @@ class LogState:
                 self.reset()                            # replaced, shortened or rewritten: start over
         if self.pos is None:
             self.full_reads += 1
-            off, line = find_header(self.path, size)
+            off, line = find_header(self.path, size, READ_BUDGET)
             self.ino = st.st_ino
             if off is None:
                 self.session, self.problem = None, ("no complete session header within the last %d MB of the log"

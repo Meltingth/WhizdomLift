@@ -192,6 +192,46 @@ for name, n_beacons in (("short file", 3), ("header before the last 64 KiB", 170
     ok(g["st_freshness"] == "UNKNOWN" and g2 == g,
        "3: the newest header says lift=2 in lift 1's log (%s, %d KiB): UNKNOWN" % (name, size // 1024), (g, g2))
 
+# a correct header far back is still found; one beyond the read budget is not trusted
+root = tempfile.mkdtemp(prefix="r2_3b_")
+t = L(2026, 12, 21, 9, 0, 0)
+lines = [header(t, 1)] + [beacon(t + timedelta(seconds=30 * i), 1) for i in range(1700)]
+last = t + timedelta(seconds=30 * 1700)
+lines.append(row(last))
+write(root, 1, lines, last)
+g = fresh(root, 1, last + timedelta(seconds=5))
+ok(g["st_freshness"] == "VALID" and g["last_valid_st_age_s"] == 5.0,
+   "3: the right header 86 KiB back is found: VALID 5", g)
+if NEW_API:
+    saved = st_age.READ_BUDGET
+    st_age.READ_BUDGET = 32 << 10
+    try:
+        g = fresh(root, 1, last + timedelta(seconds=5))
+        g2 = via(tracker(root), 1, last + timedelta(seconds=5))
+    finally:
+        st_age.READ_BUDGET = saved
+    ok(g["st_freshness"] == "UNKNOWN" and g2 == g, "3: the header beyond the read budget (32 KiB here): UNKNOWN", (g, g2))
+
+# a stop line whose time disagrees with the lines before it: the dates are not proven
+root = tempfile.mkdtemp(prefix="r2_3c_")
+t = L(2026, 12, 21, 9, 0, 0)
+write(root, 1, [header(t, 1), beacon(t, 1), row(L(2026, 12, 21, 9, 0, 5)),
+                "===== capture stopped 2026-12-22 09:00:10, 3 rows ====="], L(2026, 12, 21, 9, 0, 10))
+g = fresh(root, 1, L(2026, 12, 21, 9, 0, 20))
+ok(g["st_freshness"] == "UNKNOWN", "3: a stop line a day after its lines: UNKNOWN", g)
+root = tempfile.mkdtemp(prefix="r2_3d_")
+write(root, 1, [header(t, 1), beacon(t, 1), row(L(2026, 12, 21, 9, 0, 5)),
+                "===== capture stopped 2026-12-21 08:50:00, 3 rows ====="], L(2026, 12, 21, 9, 0, 5))
+g = fresh(root, 1, L(2026, 12, 21, 9, 0, 10))
+ok(g["st_freshness"] == "UNKNOWN", "3: a stop line 10 min before its own rows (mtime agrees with the rows): UNKNOWN", g)
+root = tempfile.mkdtemp(prefix="r2_3e_")
+write(root, 1, [header(t, 1), beacon(t, 1), row(L(2026, 12, 21, 9, 0, 5)),
+                "===== capture stopped 2026-12-21 09:00:06, 3 rows =====", row(L(2026, 12, 21, 9, 0, 7))],
+      L(2026, 12, 21, 9, 0, 7))
+g = fresh(root, 1, L(2026, 12, 21, 9, 0, 10))
+ok(g["last_valid_st_at"] == st_age.iso_utc(to_ms(L(2026, 12, 21, 9, 0, 5))),
+   "3: a row after a stop line with no new beacon is not taken (the newest proven row stays 09:00:05)", g)
+
 # --- 4. the Viewer's caches against a system clock set back 120 s --------------------------
 root = tempfile.mkdtemp(prefix="r2_4_")
 end = L(2026, 12, 21, 16, 0, 0)
@@ -239,11 +279,22 @@ ok(b2["st_sampled_at"] != b1["st_sampled_at"],
 ft.m += 0.5
 b3 = json.loads(lv.current())
 ok(b3 == b2, "4: within 2 s of monotonic time the body is served from cache")
+ft.w -= 120.0                       # set back again, and only 0.3 s really pass
+ft.m += 0.3
+b3j = json.loads(lv.current())
+ok(b3j["st_sampled_at"] != b2["st_sampled_at"],
+   "4: a clock jump drops the cache even before it expires (values from before the jump are not proven)")
+b2 = b3j
 ft.m += 2.1
 ft.w += 2.1
 b4 = json.loads(lv.current())
 ok(b4["st_sampled_at"] != b2["st_sampled_at"], "4: after 2.1 s of monotonic time it is rebuilt")
 os.chdir(here)
+
+if os.environ.get("R2_SKIP_LOAD"):                # quick runs (mutation check) skip the ~3 min load test
+    print()
+    print("%s, %d failure(s)  (load test skipped)" % ("PASS" if not fails else "FAIL", fails))
+    sys.exit(1 if fails else 0)
 
 # --- 6. four lifts, large simulated logs, answered within the Dell budget -------------------
 BUDGET_S = 4.55
