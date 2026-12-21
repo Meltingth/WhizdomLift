@@ -1,0 +1,25 @@
+﻿ทำ C ในโหมด AUDIT งาน LIFT-02 ส่วนทดสอบแยกบน DEV รอบ LIFT-20261213-R01
+เป้าหมาย ตรวจว่า replay ข้อมูลสมมติถึง HUD ได้ และจอแยกใช้ mock HTTP ได้
+ใช้ https://github.com/Meltingth/lms-ng.git ที่ codex/frontend-gateway-viewer
+ตรึง 7900c8c1aebe3ce1cdaf45e66df007e64a3bf2e8 ตรวจ source, scripts และ lockfile ก่อนรัน
+สร้างสำเนาด้วย git archive --format=zip --output=<ไฟล์ใหม่> <SHA> ในพื้นที่ชั่วคราวที่อยู่นอก repo
+ใช้พาธที่ตรวจแล้วแทนช่องตัวอย่าง แตกไฟล์ลงโฟลเดอร์ว่างใหม่และทำงานจาก root ของสำเนานั้น
+ห้ามแก้ checkout เดิม ห้ามรัน preview:gateway, SSH, ติดต่อ Viewer จริง, DB หรือ Gateway
+
+ตรวจ Node ตาม engines และ Python 3 แล้วรันในสำเนาแยก
+node --test apps/web/scripts/gateway-viewer.test.mjs
+python -B apps/web/tests/gateway-replay/poll_simulation.py
+
+ถ้าใช้ registry ที่อนุญาตได้ ให้ติดตั้งตาม lockfile เฉพาะในสำเนานี้และรัน
+npm.cmd ci --no-audit --no-fund
+npm.cmd run test --workspace @lms-ng/web -- tests/gateway-replay/fixture-path.test.tsx
+npm.cmd test
+npm.cmd run build
+npm.cmd run build:gateway --workspace @lms-ng/web
+
+ถ้าใช้ได้เฉพาะ cache ให้ใช้ npm.cmd ci --offline --no-audit --no-fund แทนการติดตั้งปกติ
+ถ้าขาดแพ็กเกจให้ระบุชื่อและรุ่น คงผลสองคำสั่งแรกไว้ ห้ามเปลี่ยน lockfile หรือยืม node_modules จากอีกสาขา
+เกณฑ์จบ ตรวจผล mock HTTP, 32 สถานะสังเคราะห์ของ S-01, การรับข้อมูลซ้ำ/ขาดช่วงและตัดการเชื่อมต่อ
+บันทึกผลทดลอง polling ตามจริง แยกผล suite เต็มจากชุดย่อยที่ซ้ำกันและผล build สองแบบ
+อย่าสรุปผลข้ามเครื่อง, การตรวจ browser, การรับรอง Contract หรือ DB จากการทดสอบนี้
+ส่ง D พร้อมระบุว่าอะไรยังต้องเทียบกับ E1/E2 และหลักฐานจากเครื่องจริง

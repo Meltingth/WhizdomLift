@@ -1,0 +1,25 @@
+﻿ปิดรอบ Lift จากงานที่ทำจริง หยุดรับงานใหม่ อ่าน Git status และผลทดสอบรอบล่าสุด
+เขียนเฉพาะบันทึกที่มีสิทธิ์เขียน ผู้ประสานงาน DEV ต่อท้าย HANDOFF.md นอก Git โดยรักษาประวัติ
+ถ้าเป็น AUDIT หรือเป็นผู้ปฏิบัติงานอีกเครื่อง ให้ส่งบล็อกกลับในแชต ห้ามแก้คิวกลาง
+แยกข้อมูลเครื่องจริงไว้ local ตัดชื่อเครื่อง IP บัญชีผู้ใช้ พาธคนอื่น ข้อมูลลับ log จริง และข้อมูลลิฟต์สด
+แนบเฉพาะสรุปที่ปลอดภัย ใช้ลิงก์ GitHub แบบ blob/<SHA>/<path> หรือไฟล์แนบพร้อม SHA-256
+ถ้าเข้าถึงหลักฐานได้เฉพาะเครื่องเดิมให้เขียน LOCAL_ONLY พร้อมวิธีขอผลสรุปจากผู้ถือหลักฐาน
+
+คืนข้อความเดียวที่ส่งต่อได้ ให้ใช้ค่า UNKNOWN สำหรับข้อเท็จจริงที่ยังพิสูจน์ไม่ได้
+round / role / revision / supersedes / timestamp ICT =
+taskId / assignedToRole / mode / objective / acceptance =
+repo / remote / branch / localSHA / upstreamSHA / remoteSHA / dirty paths =
+relatedRepo / referenceSHAs / comparedFiles / sourceDiff =
+installedBuild / runtimeEvidence / sourceOfData / observedAt =
+contractVersion / treeHash / sourcePin / gateEvidence =
+checksRun / command / scope / counts / PASS / FAIL / BLOCKED / NOT_RUN =
+browserQA / DB preparation / DB execution / integration / fieldEvidence =
+filesChanged / commit / pushStatus / captureImpact =
+evidenceLinksOrAttachments / evidenceSHA256 =
+conflicts / failedAttempts / remainingUnknowns / requiredInputFromOtherRole =
+nextAllowedAction / oneNextTask / ownerRole / verification / stopCondition =
+
+แยกผลรอบก่อนกับรอบนี้ ถ้าไม่มีการทดสอบให้เขียน NOT_RUN ระบุเหตุผล
+ผลที่ผู้พัฒนาตรวจเองไม่ใช่ independent audit หากมีผลไม่ผ่านให้รายงานข้อพบและส่ง Architect
+จบด้วยพรอมต์สั้นสำหรับแชตใหม่หนึ่งข้อความ ระบุ repo และ SHA ที่ต้องอ่าน ลิงก์หลักฐาน
+สิ่งที่ยังห้ามทำ และเกณฑ์จบ ห้ามอาศัยข้อความว่า “ตามที่คุยกันไว้” หรือพาธเครื่องเดิมอย่างเดียว

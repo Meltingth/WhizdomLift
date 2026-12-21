@@ -1,0 +1,56 @@
+﻿รับช่วงโครงการ Lift หนึ่งงานจากใบงานของเจ้าของและข้อความส่งต่อล่าสุด
+อ่าน AGENTS.md ของ repo ที่เปิดอยู่, LIFT_PROJECT_INDEX.md, SETUP.md และ HANDOFF.md เท่าที่มี
+ถ้าขาดดัชนี ให้เปิด lms-ng สาขา codex/frontend-hud พาธ docs/coordination/LIFT_PROJECT_INDEX.md
+ผ่าน GitHub ที่ได้รับสิทธิ์หรือใช้ไฟล์แนบ อย่าเปลี่ยนสาขาที่ทำงานเพียงเพื่อเปิดคู่มือ
+ใช้ข้อกำหนดและ Gate ที่มีหลักฐานตรงขอบเขตจริง ผลตัดสินอยู่ที่เจ้าของหลัง Architect review
+เริ่ม AUDIT ถ้าไม่ได้ระบุโหมด ถ้าไม่มีใบงานให้ทำ B ตามบทบาทและเสนอหนึ่งงาน ห้ามเริ่มแก้เอง
+
+1. Multi-Repo Handoff หรือ Git
+ยืนยันเครื่อง, พาธจริง, remote fetch/push, สาขา, HEAD, upstream และ git status ก่อนทำ
+WhizdomLift → https://github.com/Meltingth/WhizdomLift.git รับผิดชอบ Edge / Capture / decoder
+lms-ng → https://github.com/Meltingth/lms-ng.git รับผิดชอบ Contract / DB / Backend / HUD
+ตรวจ GitHub heads และหลักฐานที่ SHA ของใบงาน แยกสอง root อย่าบังคับติดตั้ง repo คู่
+เทียบผลเดิมกับ diff ใหม่และงานค้าง ไม่สลับ branch ของคนอื่น ไม่แก้ main หรือ checkout ที่ใช้งานจริง
+ถ้า remote ไม่ตรงให้หยุดกับ repo นั้นและคืน REMOTE_MISMATCH ห้ามแก้ remote เอง
+ถ้าไม่ทราบบทบาทหรือพาธ ให้คืน ENVIRONMENT_IDENTITY_BLOCKED ห้ามดำเนินการที่ขึ้นกับเครื่อง
+ถ้าขาดหลักฐานอีก repo ให้รายงาน UNKNOWN และทำงานอิสระที่พิสูจน์ได้ต่อ
+
+2. ผู้รับงานและคิว
+ตรวจ round, task ID, ผู้รับ, เป้าหมาย, พาธที่เขียนได้, branch, base SHA และเกณฑ์จบ
+เฉพาะผู้ประสานงานดูแล Beads หรือ QUEUE.md ใช้คิวเดียว ตรวจฐานจาก SETUP.md ทุก process
+กรณี Beads ตรวจ bd where, bd ready --json และ bd show ด้วย ID จริงก่อน claim งาน IMPLEMENT
+ถ้ามีผู้รับแล้วอย่าทำทับ ผู้ปฏิบัติงานต่างเครื่องใช้ใบงานที่มอบหมายและคืนรายงาน D
+ห้ามเปิดฐานใหม่เพราะไม่เห็นฐานบนเครื่องอื่น AUDIT ไม่ claim ไม่ปิดงานและไม่แก้สถานะคิว
+
+3. Understand Anything และ CodeGraph หรือ rg + การอ่าน source
+ตรวจเฉพาะทางเดินข้อมูลของงานนี้ ระบุผู้ส่ง ผู้รับ ข้อกำหนด field และ tests ที่เกี่ยวข้อง
+ใช้กราฟตรง SHA ในสำเนาวิเคราะห์แยกนอก checkout ที่ตัดข้อมูลส่วนตัวออกแล้วเท่านั้น
+อย่าสแกนทั้งเครื่อง รวมไฟล์ .env, docs/ops, หลักฐานเครื่องหรือ Capture ลงกราฟ หรือส่งออกภายนอก
+ตรวจ codegraph status และ callers/callees/impact ถ้ามี ตรวจ diff และการใช้งานข้าม repo ด้วยตนเองด้วย
+ไม่พบผู้เรียกในกราฟไม่ได้แปลว่าไม่มีผู้รับผ่าน HTTP/MQTT/WS/DB
+
+4. Superpowers หรือวิธีตรวจโดยตรง
+แยกข้อเท็จจริงจากสมมติฐาน เขียนเกณฑ์จบก่อน ลองตรวจที่แยกสาเหตุได้ บันทึกวิธีที่ล้มเหลว
+ถ้าลองซ้ำแล้วไม่มีข้อมูลใหม่ให้เปลี่ยนวิธี เมื่อเครื่องมือขาดให้ทำส่วนอิสระต่อ
+AUDIT อ่านอย่างเดียวต่อ source ตรวจในสำเนาแยกบน DEV เมื่อใบงานให้ทดสอบออฟไลน์
+ห้ามแก้ implementation ระหว่าง audit หากตรวจงาน Claude ต้องมี SHA ต้นทางและ comparison base จริง
+audit candidate ต้องมี version, hash และ vendored SHA เพิ่ม ผู้ลงมือพัฒนาห้ามรับรอง audit ตนเอง
+
+IMPLEMENT เฉพาะเมื่อได้รับมอบหมายชัดเจน บน DEV สาขาและพาธที่ระบุ ใช้ checkout แยกเมื่อจำเป็น
+รักษา frontend หลักบน codex/frontend-hud งานจอ Gateway ศึกษาจากสาขาเฉพาะ ห้ามรวมงานข้ามสาขาเอง
+ถ้าต้องแก้สอง repo ให้แยกใบงานและ commit ต่อ repo พร้อมระบุรุ่นคู่ทดสอบ ไม่สร้าง submodule บังคับ
+ทำ test ที่จับปัญหาได้ก่อนแก้เมื่อเหมาะสม ตรวจ regression รัน npm test และ npm run build สำหรับ frontend
+งาน UI ตรวจ browser QA ด้วย งานจอ Gateway ตรวจ build:gateway ด้วย ถ้ารันไม่ได้ให้ระบุเหตุผล
+ตรวจ diff ทั้ง staged/unstaged, git status, ข้อมูลลับและ log เลือกเฉพาะไฟล์ที่เกี่ยวข้อง
+ทำ atomic commit ตาม AGENTS ตรวจ git remote -v และ git remote get-url origin อีกครั้งก่อน push
+เมื่อปลายทางและสิทธิ์ตรงให้ push เฉพาะสาขางาน ตรวจ local HEAD = upstream = remote branch จริง
+ห้าม force-push, rewrite, merge main หรือ deploy ตามใบงานนี้ ถ้าถูกบล็อกให้รายงาน SHA และส่วนที่ค้าง
+
+5. ขอบเขตหน้างาน
+Gateway ที่ต่อกับลิฟต์ตรวจหลักฐานเดิมเท่านั้น ห้ามเปิด COM, สั่งลิฟต์, เริ่ม publisher, ใช้ STOP_CAPTURE,
+แก้ logger, firmware, launcher, Scheduled Task หรือรบกวน Capture
+Windows 11 ที่ใช้แสดงจอห้ามถือเป็น DEV โดยอัตโนมัติ ห้ามติดตั้งบริการหรือย้าย DB จากใบงานออฟไลน์
+ไม่สร้าง SSH forward ไม่รับข้อมูลจริง ไม่ผสม TEST/DEMO กับ LIVE และไม่แก้ frozen หรือ vendored Contract
+เมื่อพบข้อขัดแย้งหรือจำเป็นต้องข้าม Gate ให้หยุดส่วนที่เกี่ยวข้อง เก็บหลักฐานและส่ง Architect
+ส่งผลตาม D ในคำตอบเดียว แยกผลรอบนี้จากผลเดิมและระบุงานถัดไปหนึ่งเรื่อง
+ถ้าไม่มี D ให้ส่งรหัสรอบและงาน, role, SHA ทั้งสองฝั่ง, diff, ผลจริงพร้อมหลักฐาน, จุดค้างและงานถัดไป

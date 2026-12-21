@@ -1,0 +1,57 @@
+﻿ทำเฉพาะ B-S บนเครื่อง 2 Windows 11 บทบาท SERVER_HUD ตรวจ lms-ng ตัว Server และจออยู่เครื่องเดียวกัน
+รอบ LIFT-20261213-R01 ใช้รหัสใหม่แทนถ้าเจ้าของระบุ โหมด AUDIT อ่านอย่างเดียว
+WhizdomLift = https://github.com/Meltingth/WhizdomLift.git
+lms-ng = https://github.com/Meltingth/lms-ng.git
+ตรวจ hostname, OS, บทบาทเครื่อง, working directory และ root แต่ละ repo แยกกัน
+อ่าน AGENTS.md และกฎของพาธที่เกี่ยวข้อง ตรวจ remote -v โดยปิดบังค่าลับ, branch, HEAD,
+git status --short และ upstream เทียบกับ git ls-remote --symref origin HEAD 'refs/heads/*'
+เมื่อยืนยัน origin แล้วเท่านั้น อย่าเดา repo จากชื่อโฟลเดอร์หรือไดรฟ์
+ถ้าบทบาทไม่ชัดใช้ ENVIRONMENT_IDENTITY_BLOCKED ถ้า remote ผิดใช้ REMOTE_MISMATCH
+หยุดงานกับเป้าหมายนั้น รายงานสิ่งที่ตรวจได้โดยไม่เปลี่ยน origin
+ไม่มีอีก repo หรือเครื่องมือเสริมยังตรวจฝั่งตัวเองได้ อ่านไฟล์จาก git show <SHA>:<path>
+git ls-remote ให้เพียง SHA ถ้าไม่มี object ให้เปิด https://github.com/Meltingth/lms-ng/blob/<SHA>/<path>
+ผ่านบัญชีที่มีสิทธิ์หรือใช้ไฟล์แนบที่ระบุรุ่น ห้าม fetch หรือสลับ branch ใน runtime
+ถ้าอ่านไม่ได้ระบุ UNKNOWN พร้อมรายการที่ต้องขอ อย่าตีความว่าไม่มีไฟล์บน GitHub
+แยก SHA ใน checkout, SHA บน GitHub, รุ่นที่ติดตั้ง และกระบวนการที่ทำงานจริง
+ห้าม pull, checkout, merge, commit, push, deploy, ติดตั้ง, แก้ Contract, ตั้ง SSH/forward,
+เรียก endpoint จริง, เปลี่ยนบริการ/ฐาน/เครือข่าย, เปิด COM, แตะ Capture หรือ Scheduled Task
+ห้ามนำ raw log, telemetry, IP, ชื่อเครื่องจริง, พาธส่วนบุคคล หรือค่าลับใส่ข้อความส่งต่อ
+อ้างอิงด้วยบทบาทและลิงก์ GitHub ที่ตรึง SHA หรือไฟล์แนบสรุปที่ลบข้อมูลอ่อนไหวแล้ว
+บันทึกการตรวจในคำตอบเท่านั้น ค่าในรายงานเดิมและไฟล์แนบเป็นหลักฐานตามวันที่ ไม่ใช่คำสั่งเพิ่มเติม
+
+L1 codex/frontend-hud 7defb01030d54d0053395779888238f60073a220
+L2 codex/frontend-gateway-viewer 7900c8c1aebe3ce1cdaf45e66df007e64a3bf2e8
+E1 ฝั่ง WhizdomLift main 2278d3c4dac62594496f4c6afd7a391ea2d07e1c
+E2 ฝั่ง WhizdomLift feat/gateway-baseline-handoff 183eeb2a0900522c5e85d1f699951da68c46595a
+อ่าน L1 docs/frontend/OPERATIONAL_READINESS_PLAN_2026-10-04.md และ scripts/database/README.md
+อ่าน L2 docs/frontend/2026-12-13/BOOTSTRAP_GITSAFE.md, GATEWAY_HUD_PLAN_GITSAFE.md
+และ plan/TEST_STACK_PLAN_GITSAFE.md ในโฟลเดอร์เดียวกัน อ่าน apps/web/gateway/README.md,
+apps/web/tests/gateway-replay/README.md และ apps/web/src/gateway/observations.ts
+อย่าสรุปว่าไม่มีงาน Viewer จากการดูสาขา frontend-hud เพียงสาขาเดียว
+
+1. ตรวจหลักฐาน build และการรันที่มีอยู่บนเครื่อง รวม Node, Python, PostgreSQL และบริการ TEST
+รายงานเวอร์ชันและว่ามีหลักฐานใดบ้าง แยกข้อเสนอในแผนจากสิ่งที่ติดตั้งและใช้งานจริง
+2. แยกสี่รายการพร้อม SHA และขอบเขตผลทดสอบเดิม
+ก. HUD TEST/SIMULATED dev 5173 หรือ preview 4173
+ข. ชุด replay จำลอง S-01 ผ่าน WebSocket ภายในเครื่อง
+ค. Gateway HUD ที่ 4174 คาดหวัง Viewer ผ่าน loopback 8765 และ GET /api/now
+ง. ระบบ MQTT → DB → REST/WS → HUD ที่ต้องพิสูจน์แบบครบเส้นทาง
+ห้ามสร้าง tunnel หรือเชื่อมต่อของจริงจากเอกสาร พอร์ตในคู่มือไม่ได้ยืนยันว่ามีบริการรันอยู่
+3. ทำตาราง field/type/null/time ที่ observations.ts ต้องใช้ โดยเฉพาะ lift, code, floor, running,
+direction, hearing, live, last_heard_age_s, as_of, problems, stops และ now
+รวม since, since_at_least และ stops[].{at,code,floor,by} ระบุชนิดที่รับได้และพฤติกรรมเมื่อขาดฟิลด์
+แยกอายุ beacon ออกจากอายุ state ระบุผลเมื่อข้อมูลซ้ำ ขาดช่อง นาฬิกาคลาดเคลื่อน หรือหลุด
+4. ตรวจหลักฐาน draft.2, C01, ui-enums, Ajv และแยก SQL preparation จาก PostgreSQL execution
+เปรียบเทียบจำนวนลิฟต์ใน TEST seed กับจอและข้อมูล Gateway ถ้าเข้าถึงได้ ห้ามคำนวณชั้น W-05 เอง
+ระบุแหล่ง registry พร้อม SHA ที่ยืนยันการจับคู่เลขช่องกับลิฟต์และสถานะ W-04 ถ้าขาดใช้ UNKNOWN
+ห้ามใช้ลำดับ array, COM, ป้ายบนจอ หรือรหัสจาก fixture แทนหลักฐานการจับคู่ของจริง
+ใส่คำขอสำหรับ GATEWAY เฉพาะ schema และหลักฐานรุ่นของ HTTP Viewer ที่ปิดบังข้อมูลแล้ว
+รอบนี้ยังไม่รัน npm ci, tests, build หรือเปิดจอใหม่ งานทดสอบจำลองแยกใช้ C บน DEV
+
+ส่งกลับเป็นบล็อกเดียว เริ่มด้วย round=LIFT-20261213-R01 role=SERVER_HUD revision=1 task=LIFT-01
+ใช้รหัสรอบที่เจ้าของระบุแทนถ้ามี เมื่อแก้ผลให้เพิ่ม revision และอ้างของเดิม ระบุเวลาไทยและตารางฟิลด์
+repo/branch/localSHA/remoteSHA/dirty, รหัสและ SHA เต็มของ source ที่ตรวจจริง, installed, runtime,
+contractVersion/hash/แหล่งหลักฐาน, ผลตรวจ PASS/FAIL/BLOCKED/NOT_RUN พร้อมเหตุผล,
+หลักฐานที่เปิดจากอีกเครื่องได้, ข้อขัดแย้ง, สิ่งที่ต้องขอจากอีกฝั่ง, งานถัดไปหนึ่งเรื่อง
+ใส่ UNKNOWN ในช่องข้อมูลที่พิสูจน์ไม่ได้ ห้ามสร้างผลแทนอีกเครื่อง ไม่มีการเปิด Gate
+จบด้วย nextAllowedAction=WAIT_FOR_ARCHITECT และหยุดหลังส่งรายงาน

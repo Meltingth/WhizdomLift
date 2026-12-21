@@ -1,0 +1,59 @@
+﻿ตั้งค่าเครื่องมือสำหรับโครงการ Lift เฉพาะโปรไฟล์ผู้ใช้บน DEV ที่ใช้พัฒนาจริง
+ถ้าอยู่ที่ Gateway, Server ที่ทำงานอยู่ หรือยังไม่ยืนยัน DEV ให้ตรวจสิ่งที่มีแบบอ่านอย่างเดียว
+ส่งผลและข้ามการติดตั้งทั้งหมด งาน B–D ทำได้ด้วย Git และการอ่าน source
+รอบ A ไม่แก้ repo ทั้งสอง, hooks ของ repo, บริการ, policy, firewall, ฐานจริง หรือ Capture
+
+ตรวจ OS/สถาปัตยกรรม, shell ที่ Agent ใช้จริง, Git, Python, Node.js, npm, pnpm, Codex CLI ถ้ามี
+แยก Windows จาก WSL ตรวจรายชื่อ skills/plugins/MCP ที่เรียกได้จริงโดยไม่พิมพ์ค่าลับ
+อ่าน README และ --help รุ่นที่พบ ตรวจที่มา รุ่น สิทธิ์ และพาธชนกันก่อนใช้
+ติดตั้งเฉพาะที่ขาดแบบ user scope ตามรุ่นที่ตรวจแล้ว ห้ามบังคับอัปเกรดหรือเขียนทับของเดิม
+เก็บสำรองเฉพาะค่าที่จะแก้ในพื้นที่ส่วนตัว เมื่อขั้นใดติดขัดให้รายงานและไปข้อต่อไป
+
+ตรวจพื้นที่ประสานงาน Lift เดิมที่เจ้าของระบุ ถ้าไม่มี ใช้ Join-Path $HOME 'Lift-Coordination'
+ยืนยันว่าอยู่นอกทุก repo และไม่ผ่าน junction ไปยัง runtime หากพบหลายชุดให้คงไว้และรายงาน
+ผู้ประสานงานเพียงคนเดียวดูแลคิว ใช้ SETUP.md, HANDOFF.md, QUEUE.md เฉพาะในพื้นที่นี้
+เครื่องอื่นส่งผลผ่านข้อความที่ปิดบังข้อมูลแล้ว ชื่อโฟลเดอร์เหมือนกันคนละเครื่องไม่ได้ทำให้ข้อมูลตรงกัน
+
+1. Multi-Repo Handoff
+ตรวจ skill multi-repo-handoff และอ่าน SKILL.md, references/records.md, scripts/snapshot.py ถ้ามี
+ใช้เฉพาะต้นฉบับที่เจ้าของให้และตรวจไว้ ถ้าขาดและมีต้นฉบับครบให้ติดตั้งในพื้นที่ skills ระดับผู้ใช้
+ตรวจ --help ด้วย Python ในตัวอย่างแยกและทดสอบการรับช่วงใน session ใหม่
+ห้ามเดา package, clone จากหน้ารายละเอียด หรือใช้กับ runtime ถ้าขาดให้บันทึก ORIGINAL UNAVAILABLE
+ใช้ git status, git rev-parse HEAD, git ls-remote, git show, Get-FileHash และแบบส่งผล B–D แทน
+
+2. Understand Anything จาก https://github.com/Egonex-AI/Understand-Anything
+ตรวจ prerequisites และเป้าหมายการติดตั้งของรุ่นจริง ตรวจ UA_REPO_URL และจุดเชื่อมโฟลเดอร์ก่อน
+ถ้าต้องลงบน Windows ให้บันทึก install.ps1 จาก commit ที่ตรวจใน repo ต้นทางลงไฟล์ชั่วคราว
+ตรวจเนื้อหา สิ่งที่สคริปต์จะดาวน์โหลดและ path แล้วใช้ตัวเลือก codex ตามคู่มือของรุ่นนั้น
+อย่าส่งสคริปต์จากเครือข่ายเข้า Invoke-Expression ถ้าต้อง build ให้ใช้ lockfile ของเครื่องมือนั้น
+ทดสอบ $understand บนตัวอย่างจำลองที่ไม่มีข้อมูลลูกค้า ตรวจตำแหน่งกราฟและรุ่น source
+หากไม่มี ใช้ rg หรือ git grep ตามข้อมูลจากผู้ส่งถึงผู้รับและอ้าง path กับ SHA
+
+3. Beads จาก https://github.com/gastownhall/beads เฉพาะผู้ประสานงาน
+ตรวจ bd version, bd init --help และ bd where ใช้ @beads/bd รุ่นที่ตรวจแล้วใน npm prefix ของผู้ใช้
+หรือ release ที่ตรวจ checksum ได้ ค้นฐานเดิมก่อน ห้ามสร้างฐานแยกที่ Gateway หรือที่ Server อีกชุด
+ทุก process ที่ใช้ bd ให้ตั้ง BEADS_DIR เป็นพาธ .beads ของ Lift ที่ยืนยันแล้วเฉพาะ process
+ตั้ง BD_DOLT_LOCAL_ONLY=true เฉพาะ process เมื่อรุ่นนั้นรองรับ ตรวจว่าไม่มี remote sync ที่ไม่ตั้งใจ
+กรณีฐานใหม่เท่านั้น เข้าโฟลเดอร์กลางนอก Git ตรวจว่าไม่มีฐานเดิมแล้วใช้ bd init --quiet --stealth
+ยืนยัน local-only ตามคู่มือรุ่นจริง โหมด stealth อย่างเดียวไม่รับรองการปิด sync
+ห้าม bd setup --global ห้ามเพิ่ม hooks หรือแก้ AGENTS ใน repo ต้นทาง
+ตรวจ bd where ก่อนเขียนทุกครั้ง และ bd ready --json จากสองตำแหน่งทดสอบให้เห็นฐานเดียวกัน
+ถ้ายืนยันฐานไม่ได้ให้ใช้รายการเสนอใน HANDOFF.md ห้ามสร้างฐานซ้ำ
+ถ้าไม่มี Beads ตั้งแต่ต้นให้ใช้ QUEUE.md ของผู้ประสานงานเป็นคิวเดียวจนกว่าจะย้ายเข้าฐาน
+
+4. CodeGraph จาก https://github.com/colbymchenry/codegraph
+ตรวจ @colbymchenry/codegraph รุ่นที่เลือกใน user prefix และ codegraph --help
+ดู codegraph install --print-config codex ก่อน ถ้าต้องเพิ่ม MCP ให้เทียบ codex mcp list
+ใช้ codex mcp add ตาม --help เฉพาะรายการที่ขาดและตรงกับ preview คงรายการและสิทธิ์เดิม
+ทดสอบ codegraph init --local-only และ codegraph status ในโครงการตัวอย่างแยก
+ให้ Codex ค้นสัญลักษณ์ที่ทราบผ่าน MCP ตรวจ CLI และ MCP แยกผล หากใช้ไม่ได้ให้อ่าน diff กับ tests โดยตรง
+
+5. Superpowers จาก https://github.com/obra/superpowers
+ตรวจตลาดปลั๊กอินทางการและผู้เผยแพร่ ใช้หน้าปลั๊กอินหรือ /plugins ตามเครื่องมือที่รองรับ
+ไม่เดา plugin ID ตรวจการเรียก writing-plans, systematic-debugging, test-driven-development
+และ verification-before-completion ตามชื่อที่มีจริง ขาดตัวใดให้ใช้ขั้นตอนวิเคราะห์และตรวจผลใน C
+
+ส่งตารางเครื่องมือ รุ่น วิธีตรวจ ผลจริง สิ่งที่ยังขาด วิธีสำรองและย้อนการตั้งค่า
+ใช้ VERIFIED, RESTART REQUIRED, CLI ONLY, BLOCKED หรือ ORIGINAL UNAVAILABLE ตามจริง
+บันทึกเฉพาะผลที่ปลอดภัยและพาธท้องถิ่นใน SETUP.md ระบุสิ่งที่ต้องทดสอบอีกครั้งหลังเปิดแชตใหม่
+ห้ามสรุปว่าติดตั้งสำเร็จจาก exit code อย่างเดียว ห้ามส่งข้อมูลเครื่องไปยัง GitHub
