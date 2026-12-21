@@ -384,25 +384,30 @@ open(os.path.join(base_dir, "lift_view.py"), "w", encoding="utf-8").write(src)
 shutil.copyfile(os.path.join(VIEWER, "board.html"), os.path.join(base_dir, "board.html"))
 
 
-def check_sample(d, last, code, previous):
+def check_sample(d, last, code, previous, phase):
     """Simulate the receiver and check that a fresh time never covers an older position/ST."""
     stamp = datetime.fromisoformat(d["st_sampled_at"])
     age = time.time() - datetime.strptime(d["now"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ).timestamp()
     ok(-5 <= age < 10 and d["now"] == stamp.astimezone(TZ).strftime("%Y-%m-%d %H:%M:%S"),
        "6: current report, matching local and UTC second", (age, d["now"], stamp))
-    if previous == d:                             # a 2 s poll can land just before cache expiry
-        return
+    # A 2 s poll can land just before cache expiry, but even a cache hit must
+    # agree with the input. A changed position cannot reuse the previous body.
+    warming = phase in ("cold", "cache", "quiet")
     if previous is not None:
-        ok(d["st_sampled_at"] > previous["st_sampled_at"], "6: rebuilt sample advances")
+        ok((warming and d == previous) or d["st_sampled_at"] > previous["st_sampled_at"],
+           "6: unchanged input may reuse a report, rebuilt samples advance")
     elapsed_ms = round(stamp.timestamp() * 1000) - to_ms(last)
     ok(0 <= elapsed_ms < 90000, "6: sampled after the latest simulated ST", elapsed_ms)
     expected = last.replace(tzinfo=TZ).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     for lift in d["lifts"]:
         values = (lift["st_freshness"], lift["last_valid_st_at"], lift["last_valid_st_age_s"])
-        if values not in (("UNKNOWN", None, None), ("VALID", expected, elapsed_ms / 1000)):
-            ok(False, "6: exact ST or UNKNOWN while catching up", (lift["lift"], values, expected, elapsed_ms))
-        if lift.get("last_line") != str(last) or lift.get("code") != code:
-            ok(False, "6: latest settled position", (lift["lift"], lift.get("last_line"), lift.get("code"), last, code))
+        exact = type(values[2]) in (int, float) and values == ("VALID", expected, elapsed_ms / 1000)
+        ok(exact or (warming and values == ("UNKNOWN", None, None)),
+           "6: %s lift %d exact ST%s" % (phase, lift["lift"], " or UNKNOWN" if warming else ""),
+           (values, expected, elapsed_ms))
+        ok(lift.get("last_line") == str(last) and lift.get("code") == code,
+           "6: %s lift %d latest settled code %d" % (phase, lift["lift"], code),
+           (lift.get("last_line"), lift.get("code"), last))
 
 
 def run_viewer(vdir, label, folder):
@@ -437,7 +442,7 @@ def run_viewer(vdir, label, folder):
             ok([x["lift"] for x in d["lifts"]] == list(SIZES), "6: four lift IDs in order")
             if label == "candidate":
                 ok(elapsed <= BUDGET_S, "6: request #%d <= %.2f s" % (len(times), BUDGET_S), elapsed)
-                check_sample(d, last, code, reports[-1] if reports else None)
+                check_sample(d, last, code, reports[-1] if reports else None, phase)
             phases.append("cache" if reports and d == reports[-1] else phase)
             reports.append(d)
             return body
@@ -449,6 +454,7 @@ def run_viewer(vdir, label, folder):
                 append(path_of(folder, n), [beacon(t, n), row(t, code)], t)
             return t
 
+        # The child has loaded the Viewer before these first new rows arrive.
         last = grow(2)
         cold = get("cold", 2, last)
         start_poll = time.monotonic()
@@ -475,7 +481,7 @@ def run_viewer(vdir, label, folder):
         if label == "candidate":
             ok(reports[-1]["st_sampled_at"] > reports[-2]["st_sampled_at"], "6: sample advances after expiry")
         final = {x["lift"]: x.get("st_freshness") for x in reports[-1]["lifts"]}
-        return times[0], reports[0], times[1:], phases[1:], final
+        return times, reports[0], phases, final
     finally:
         proc.terminate()
         proc.wait()
@@ -483,22 +489,31 @@ def run_viewer(vdir, label, folder):
 
 
 with tempfile.TemporaryDirectory(prefix="r2_baseline_") as log_dir:
-    b_first, _, b_steady, b_phases, _ = run_viewer(base_dir, "baseline", log_dir)
+    b_times, _, b_phases, _ = run_viewer(base_dir, "baseline", log_dir)
 with tempfile.TemporaryDirectory(prefix="r2_candidate_") as log_dir:
-    n_first, n_d1, n_steady, n_phases, n_final = run_viewer(VIEWER, "candidate", log_dir)
+    n_times, n_d1, n_phases, n_final = run_viewer(VIEWER, "candidate", log_dir)
 fixture.cleanup()
+b_first, *b_steady = b_times
+n_first, *n_steady = n_times
 print("note: baseline Viewer (no ST): first %.2f s, steady %s s" % (b_first, ["%.2f" % x for x in b_steady]))
 print("note: this Viewer:            first %.2f s, steady %s s" % (n_first, ["%.2f" % x for x in n_steady]))
 print("note: first answer per lift:", {x["lift"]: x.get("st_freshness") for x in n_d1["lifts"]})
 ok(n_first - b_first <= 1.0, "6: the ST part adds at most 1 s to the first answer (%.2f s vs %.2f s without it)" % (n_first, b_first))
 ok(max(n_steady) - max(b_steady) <= 1.0,
    "6: ... and at most 1 s to later answers (worst %.2f s vs %.2f s)" % (max(n_steady), max(b_steady)))
-for index, (candidate, phase) in enumerate(zip(n_steady, n_phases, strict=True)):
-    # A slow baseline can miss polling slots and serve a cached body when this
-    # Viewer rebuilt one. Compare like requests, preferring the same slot.
-    ref = b_phases.index(phase) if phase != b_phases[index] and phase in b_phases else index
-    delta = candidate - b_steady[ref]
-    ok(delta <= 1.0, "6: request #%d vs baseline #%d delta %+.3f s <= 1 s" % (index + 2, ref + 2, delta))
+for index, (candidate, baseline, phase) in enumerate(zip(n_times, b_times, n_phases, strict=True)):
+    # Both limits apply. A slow baseline can miss polling slots and serve a
+    # cached body when the candidate rebuilt one. Keep the ordinal comparison,
+    # then compare the same work at this slot or its first baseline occurrence.
+    ordinal = candidate - baseline
+    ok(ordinal <= 1.0, "6: ordinal #%d delta %+.3f s <= 1 s" % (index + 1, ordinal))
+    if phase not in b_phases:
+        ok(False, "6: no baseline for phase %s at request #%d" % (phase, index + 1))
+        continue
+    ref = index if b_phases[index] == phase else b_phases.index(phase)
+    delta = candidate - b_times[ref]
+    ok(delta <= 1.0, "6: phase %s #%d vs baseline #%d delta %+.3f s <= 1 s" %
+       (phase, index + 1, ref + 1, delta))
 ok(n_final and all(v == "VALID" for v in n_final.values()), "6: once read, all four lifts are VALID", n_final)
 over = [x for x in [n_first] + n_steady if x > BUDGET_S]
 print("BUDGET %.2f s: %d failures of %d requests" % (BUDGET_S, len(over), len(n_steady) + 1))

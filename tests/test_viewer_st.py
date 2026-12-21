@@ -443,14 +443,25 @@ if base_src:
             return datetime(2026, 12, 21, 16, 0, 0, 500000)
 
     base["datetime"] = FixedDT
-    old = base["snapshot"]()
+    unfiltered = base["snapshot"]()
     lv._per_lift.clear()
     lv.clock_ms = lambda: to_ms(L(2026, 12, 21, 16, 0, 0, 500))
     new = lv.snapshot()
+    # Lift 3 has no identity beacon. Check the unsafe legacy difference
+    # explicitly, then require full compatibility with that one row removed.
+    before = unfiltered["lifts"][2]
+    after = new["lifts"][2]
+    ok(before["lift"] == after["lift"] == 3 and before.get("code") is not None
+       and not after.get("live") and not after.get("stops") and after.get("code") is None
+       and after.get("direction") is None and after.get("floor") is None,
+       "a row without identity no longer supplies the legacy position")
+    write(root, 3, [header(L(2026, 12, 21, 15, 0, 0), 3)], end)
+    base["_per_lift"].clear()
+    old = base["snapshot"]()
     new_keys = {"last_valid_st_at", "last_valid_st_age_s", "st_freshness"}
     same_top = {k: old[k] for k in old if k != "took_s"} == {k: new[k] for k in old if k not in ("took_s", "lifts")} | {"lifts": [
         {k: v for k, v in x.items() if k not in new_keys} for x in new["lifts"]]}
-    ok(same_top, "old fields: identical values to the baseline Viewer on the same logs and clock",
+    ok(same_top, "old fields: baseline values for the same proven inputs and clock",
        [k for k in old if k not in ("took_s", "lifts") and old[k] != new.get(k)])
     ok(set(new) - set(old) == {"st_sampled_at"} and all(set(n_) - set(o_) == new_keys for o_, n_ in zip(old["lifts"], new["lifts"])),
        "only st_sampled_at and the three per-lift fields are added")

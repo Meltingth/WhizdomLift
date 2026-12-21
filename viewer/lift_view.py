@@ -10,7 +10,9 @@ in history beyond the most recent 256 KiB without delaying the current position.
 GET /api/now also says when each lift last sent a valid ST row (st_age.py):
 st_sampled_at (UTC, the instant of "now"), and per lift last_valid_st_at,
 last_valid_st_age_s and st_freshness (VALID < 90 s <= STALE, UNKNOWN when the
-time cannot be proven). Everything else is unchanged.
+time cannot be proven). After a restart VALID requires a new receipt, even
+when the last line in the log is a recent ST. Direct retrospective reads
+before serving can date that terminal ST but cannot certify continuity.
 
 The ST time is the PC time log_lift.py stamped on the newest data row that passed
 its checks; it says when a valid ST was logged, not where the car physically is.
@@ -111,25 +113,79 @@ TAIL_BYTES = 256 << 10
 _per_lift = {}
 
 
+_headers = {}
+_history_idle = threading.Event()
+_history_idle.set()
+
+
+def revision(fh, n):
+    """Include the embedded session header in *all* caches, even during
+    startup when there is no published ST time to recheck. As in LogState,
+    trust appends only after rechecking the last cursor and header bytes.
+    """
+    s = os.fstat(fh.fileno())
+    size = s.st_size
+    head = fh.read(4096)
+    fh.seek(max(len(head), size - 4096))
+    key = (s.st_dev, s.st_ino, size, s.st_mtime_ns, hashlib.sha256(head + fh.read(4096)).digest())
+    prior = _headers.get(n)
+    if prior:
+        old, (off, raw), tail = prior
+        if off is None and old == key:
+            return key, (None, None)
+        if off is not None and old[:2] == key[:2] and old[2] <= size <= off + st_age.READ_BUDGET:
+            fh.seek(off - 1 if off else off)
+            check = b"\n" + raw if off else raw
+            if fh.read(len(check)) == check:
+                if old == key:
+                    return key, (off, raw)
+                if 0 < size - old[2] <= st_age.SYNC_BYTES:
+                    fh.seek(old[2] - len(tail))
+                    end = fh.read(size - old[2] + len(tail))
+                    if end.startswith(tail) and st_age.HEADER_BYTES not in end:
+                        _headers[n] = (key, (off, raw), end[-st_age.TAIL:])
+                        return key, (off, raw)
+    info = st_age._scan_header(fh, size, st_age.READ_BUDGET)
+    fh.seek(max(0, size - st_age.TAIL))
+    _headers[n] = (key, info, fh.read(st_age.TAIL))
+    return key, info
+
+
 def version(n):
-    """Guard cached positions against rotation, truncation and in-place rewrites."""
     try:
         with open("capture_lift_%d.log" % n, "rb") as fh:
-            s = os.fstat(fh.fileno())
-            head = fh.read(4096)
-            fh.seek(max(len(head), s.st_size - 4096))
-            return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns,
-                    hashlib.sha256(head + fh.read(4096)).digest())
+            return revision(fh, n)
     except OSError:
         return None
 
 
-def recent(n, now):
-    """Use lift_now on the recent window. Defer its 1/4/16 MiB history search."""
+def read_window(n, size):
+    idle = _history_idle if size > TAIL_BYTES else None
+    if idle is not None:
+        idle.wait()
+    with open("capture_lift_%d.log" % n, "rb") as fh:
+        key, info = revision(fh, n)
+        return st_age.position_lines(fh, key[2], n, size, info, idle)
+
+
+def position(n, now, *, history=False):
+    """The same validation and debounce for recent positions and older stops."""
     path = "capture_lift_%d.log" % n
     written = ln.cs.written_ago(path, now)
-    lines, whole = ln.read_tail(path, TAIL_BYTES)
-    pos, more = ln.analyse(lines, n, now, written, 6, TAIL_BYTES)
+    size = 1 << 20 if history else TAIL_BYTES
+    while True:
+        lines, whole = read_window(n, size)
+        pos, more = ln.analyse(lines, n, now, written, 6, size)
+        if not history or whole or not more or size >= ln.MAX_TAIL_BYTES:
+            break
+        size = min(size * 4, ln.MAX_TAIL_BYTES)
+    # last_line_age_s may describe a whole-second beacon AFTER a fractional
+    # ST. Only reuse a motion result once the row itself has settled.
+    last = next((line for line in reversed(lines) if line[:1].isdigit()), None)
+    if last:
+        age = ln.cs.secs_ago(last[:8], written, now)
+        age_ms = round(age * 1000) + now.microsecond // 1000 - int(last[9:12])
+        pos["_settling"] = age_ms < ln.HOLD_MS
     return {"lift": n, "verdict": None, "verdict_notes": [], "live": False, **pos}, more and not whole
 
 
@@ -139,7 +195,7 @@ def aged(entry, rev, t, now, *, rechecked=False):
         return None
     elapsed = t - entry[1]
     r = dict(entry[2])
-    if elapsed < 0 or (elapsed >= REFRESH_S and not rechecked) or r.get("last_line_age_s", 0) < 0.3:
+    if elapsed < 0 or (elapsed >= REFRESH_S and not rechecked) or r.get("_settling"):
         return None                         # a new position may be settling
     if r.get("hearing") and r["last_heard_age_s"] + elapsed >= ln.cs.STALE_SECS:
         return None                         # closed stretch may now be silent
@@ -203,7 +259,7 @@ class History:
                     interval = sys.getswitchinterval()
                     try:
                         sys.setswitchinterval(min(interval, 0.0005))
-                        deep = ln.status(n, quick=True, now=now, tail_bytes=1 << 20, stops=6)
+                        deep, _ = position(n, now, history=True)
                     finally:
                         sys.setswitchinterval(interval)
                     if version(n) == rev:
@@ -234,7 +290,7 @@ def one(n, now, rev, t):
                 r = {"lift": n, "verdict": "NO LOG", "verdict_notes": [], "live": False,
                      "problems": ["no capture_lift_%d.log" % n]}
             else:
-                r, more = recent(n, now)
+                r, more = position(n, now)
                 if more:
                     # Keep proven stops on a quiet refresh only if both the file
                     # and current state still agree with the deep read.
@@ -248,6 +304,7 @@ def one(n, now, rev, t):
         except Exception as e:                    # show it, keep serving
             r = {"lift": n, "live": False, "problems": ["error: %r" % e]}
     r = dict(r)
+    r.pop("_settling", None)
     r["top"] = top_code(n)
     r["ticks"] = TICKS[n]
     code = r.get("code")
@@ -283,6 +340,9 @@ def snapshot(sample_ms=None):
         st, why = _st.for_lift(n, sample_ms)
         if rev is None or rev != version(n):
             _per_lift.pop(n, None)
+            if rev is not None:
+                r = {"lift": n, "verdict": None, "verdict_notes": [], "live": False,
+                     "top": top_code(n), "ticks": TICKS[n], "problems": ["log changed during read"]}
             st, why = st_age.UNKNOWN, "log absent or changed while building the report"
         r.update(st)
         if _st_why.get(n) != why:                  # say why a lift is UNKNOWN, once per change
@@ -297,29 +357,43 @@ def snapshot(sample_ms=None):
             "took_s": round(mono() - t0, 2), "read": read, "lifts": lifts}
 
 
-def current():
+def current(*, publish=False):
+    """A direct read can inspect recorded data. HTTP always starts publishing
+    under the lock and can never reuse a pre-publication diagnostic response."""
     with _lock, _st.hold():
-        started, sample = mono(), clock_ms()
-        if clock_jumped(sample / 1000, started):
-            _cache["t"] = None
-            _per_lift.clear()
-            _history.clear()
-        versions = tuple(version(n) for n in LIFTS)
-        if (_cache["t"] is not None and started - _cache["t"] < EVERY_S
-                and versions == _cache["versions"]):
-            # Same size, mtime and end blocks need not mean the session header
-            # in the middle survived. Verify proven ST at its ORIGINAL sample.
-            if all(_st.for_lift(n, _cache["sample"])[0] == fields
-                   for n, fields in _cache["proof"].items()):
-                return _cache["body"]
-            _per_lift.clear()
-            _history.clear()
-        report = snapshot(sample)
-        proof = {r["lift"]: {k: r[k] for k in st_age.UNKNOWN}
-                 for r in report["lifts"] if r["st_freshness"] != "UNKNOWN"}
-        _cache.update(t=started, versions=versions, sample=sample, proof=proof,
-                      body=json.dumps(report).encode("utf-8"))
-        return _cache["body"]
+        _history_idle.clear()
+        try:
+            return _report(publish)
+        finally:
+            _history_idle.set()
+
+
+def _report(publish):
+    if _st.begin_reporting(publish):
+        _cache["t"] = None
+    started, sample = mono(), clock_ms()
+    if clock_jumped(sample / 1000, started):
+        _cache["t"] = None
+        _per_lift.clear()
+        _history.clear()
+    versions = tuple(version(n) for n in LIFTS)
+    if (_cache["t"] is not None and started - _cache["t"] < EVERY_S
+            and versions == _cache["versions"]
+            and (sample == _cache["sample"] or not _cache["settling"])):
+        # Recheck the original sample in case the background reader has
+        # learned something that invalidates the published evidence.
+        if all(_st.for_lift(n, _cache["sample"])[0] == fields
+               for n, fields in _cache["proof"].items()):
+            return _cache["body"]
+        _per_lift.clear()
+        _history.clear()
+    report = snapshot(sample)
+    proof = {r["lift"]: {k: r[k] for k in st_age.UNKNOWN}
+             for r in report["lifts"] if r["st_freshness"] != "UNKNOWN"}
+    settling = any(entry[2].get("_settling") for entry in _per_lift.values())
+    _cache.update(t=started, versions=versions, sample=sample, proof=proof, settling=settling,
+                  body=json.dumps(report).encode("utf-8"))
+    return _cache["body"]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -333,7 +407,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/api/now"):
-            self._send(current(), "application/json; charset=utf-8")
+            self._send(current(publish=True), "application/json; charset=utf-8")
         elif self.path in ("/", "/index.html"):
             with open(os.path.join(HERE, "board.html"), "rb") as fh:
                 self._send(fh.read(), "text/html; charset=utf-8")

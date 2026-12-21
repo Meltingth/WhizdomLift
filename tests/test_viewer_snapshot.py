@@ -68,6 +68,19 @@ class Report(unittest.TestCase):
         self.write(row(13, 2), 13, "ab")
         self.assertEqual(self.report(15, 6)["last_valid_st_age_s"], 2)
 
+    def test_replacing_reader_after_quiet_rollback(self):
+        self.assertEqual(self.report(125, 0)["st_freshness"], "STALE")
+        self.assertEqual(self.report(10, 1)["st_freshness"], "UNKNOWN")
+        self.write("--- FW TEST LIFT=1 10:00:11 ---\n", 11, "ab")
+        self.assertEqual(self.report(12, 3)["st_freshness"], "UNKNOWN")
+        self.lv._st = self.lv.st_age.Tracker(self.path.parent, lifts=(1,), tz=ICT, background=False)
+        self.lv._clock.update(wall=None, mono=None)
+        self.lv._cache["t"] = None
+        self.lv._per_lift.clear()
+        self.assertEqual(self.report(13, 4)["st_freshness"], "UNKNOWN")
+        self.write(row(14, 2), 14, "ab")
+        self.assertEqual(self.report(15, 6)["last_valid_st_age_s"], 1)
+
     def test_short_rollback_at_threshold(self):
         self.assertEqual(self.report(95, 1)["st_freshness"], "STALE")
         self.assertEqual(self.report(94.9, 1.1)["st_freshness"], "UNKNOWN")
@@ -86,6 +99,24 @@ class Report(unittest.TestCase):
         self.write(pad + HEADER.replace("lift=1", "lift=2") + BEACON + pad + row(5, 2), 5)
         self.assertEqual(self.report(11, 1)["st_freshness"], "UNKNOWN")
 
+    def test_position_cache_rechecks_embedded_header_even_without_age(self):
+        pad = ("#" * 1023 + "\n") * 6
+        for delay in (1, 3):
+            with self.subTest(delay=delay):
+                self.lv._clock.update(wall=None, mono=None)
+                self.lv._cache["t"] = None
+                self.lv._per_lift.clear()
+                self.write(pad + HEADER + BEACON + pad + row(5, 2), 5)
+                self.lv._st = self.lv.st_age.Tracker(self.path.parent, lifts=(1,), tz=ICT,
+                                                      background=False)
+                self.lv._st.begin_reporting(publish=True)
+                first = self.report(10, 0)
+                self.assertEqual((first["st_freshness"], first["code"]), ("UNKNOWN", 2))
+                self.write(pad + HEADER.replace("lift=1", "lift=2") + BEACON + pad + row(5, 2), 5)
+                changed = self.report(10 + delay, delay)
+                self.assertIsNone(changed.get("code"))
+                self.assertFalse(changed["live"])
+
     def test_session_changed_during_read(self):
         original = self.lv._st.for_lift
 
@@ -98,6 +129,8 @@ class Report(unittest.TestCase):
         self.assertEqual(r["st_freshness"], "UNKNOWN")
         self.assertIsNone(r["last_valid_st_at"])
         self.assertIsNone(r["last_valid_st_age_s"])
+        self.assertIsNone(r.get("code"))
+        self.assertFalse(r["live"])
         self.assertEqual(self.report(13, 4)["code"], 8)
 
     def test_fresh_status_cannot_outlive_hearing_timeout(self):
@@ -111,17 +144,17 @@ class Report(unittest.TestCase):
         expected = self.lv.ln.status(1, now=START.replace(tzinfo=None) + timedelta(seconds=30),
                                      quick=True, tail_bytes=1 << 20, stops=6)
         self.assertEqual(len(expected["stops"]), 6)
-        read = self.lv.ln.read_tail
+        read = self.lv.read_window
         started, release = threading.Event(), threading.Event()
 
-        def slow_history(path, size):
+        def slow_history(n, size):
             if size > 1 << 20:
                 started.set()
                 if not release.wait(3):
                     raise TimeoutError("blocked report on deep history")
-            return read(path, size)
+            return read(n, size)
 
-        with patch.object(self.lv.ln, "read_tail", side_effect=slow_history):
+        with patch.object(self.lv, "read_window", side_effect=slow_history):
             try:
                 r = self.report(30, 0)
                 self.assertEqual(r.get("code"), 2, r)

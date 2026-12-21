@@ -25,6 +25,9 @@ Dating (rows carry only HH:MM:SS.mmm):
   - Every visible clock rollback discards earlier ST evidence. A quiet log can
     miss a rollback, so the Viewer also records file offsets when its own wall
     clock goes back. Only subsequent ST rows can restore freshness.
+  - The HTTP publisher takes a file boundary before the worker starts. It
+    can show STALE history, but VALID requires a complete ST starting at or
+    beyond that boundary. A restart loses any memory of silent clock changes.
   - The inferred date may be wrong after a long silence. The chain is accepted
     only when its newest line agrees with mtime; otherwise the lift is UNKNOWN.
   - mtime is only that check: it never dates a row. A beacon, a marker, a new
@@ -116,13 +119,71 @@ def classify(line, lift):
         if h > 23 or mi > 59 or s > 59:
             return "none", None, None
         tod, body = h * 3600 + mi * 60 + s, m.group(1)
-        b = BEACON.match(body)
-        if b:
+        if body.startswith("FW "):
+            b = BEACON.match(body)
+            if not b or body.count("LIFT=") != 1:
+                return "beacon_other", tod, None
             return ("beacon_ok" if b.group(1) == str(lift) else "beacon_other"), tod, b.group(1)
         if body.startswith(BREAKS) or BUSY in body:
             return "break", tod, body
         return "mark", tod, None
     return "none", None, None
+
+
+def conflict(kind, detail):
+    return kind == "beacon_other" or (kind == "break" and detail.startswith("wrong board on "))
+
+
+def position_lines(fh, size, lift, limit, header_info, idle=None):
+    """Give the motion decoder complete, identified rows from just this session.
+
+    A cut window starts unproved. A beacon IN that window can prove subsequent
+    rows, but cannot vouch for the session header or any preceding data. Keep
+    the header out of a cut window so analyse() still asks for deeper history.
+    """
+    off, raw = header_info
+    if raw is None:
+        return [], True
+    header = raw.rstrip(b"\r\n").decode("utf-8", "replace")
+    h = HEADER.fullmatch(header)
+    if not h or h.group(2) != str(lift):
+        return [], True
+    datetime.strptime(h.group(1), "%Y-%m-%d %H:%M:%S")
+    whole = size - off <= limit
+    lines = [header] if whole else []
+    start = off + len(raw) if whole else max(off + len(raw), size - limit - 1)
+    fh.seek(start)
+    data = fh.read(size - start)
+    if not whole and start > off + len(raw):
+        data = data.partition(b"\n")[2]
+    proved = False
+    pending = []
+    for i, b in enumerate(data.split(b"\n")[:-1]):
+        if idle is not None and i % 512 == 0:
+            idle.wait()
+        line = b.rstrip(b"\r").decode("utf-8", "replace")
+        kind, _, detail = classify(line, lift)
+        if kind == "row":
+            if not proved:
+                continue
+            pending.append(len(lines))
+        elif kind == "beacon_ok":
+            proved = True
+            pending.clear()
+        elif conflict(kind, detail):
+            # Revoke the same unconfirmed rows that Session.feed retracts.
+            for index in pending:
+                lines[index] = ""
+            pending.clear()
+            proved = False
+            if kind == "beacon_other":
+                line = "--- wrong board on log " + line[-12:]
+        elif kind in ("lost", "break", "stopped"):
+            proved = False
+        elif kind != "mark":
+            continue
+        lines.append(line)
+    return lines, whole
 
 
 class Session:
@@ -133,7 +194,7 @@ class Session:
         self.cur = header_dt            # date-time of the newest stamped line so far
         self.proved = False             # a beacon for this lift since the last break
         self.identity_epoch = 0         # advances at each conflicting board identity
-        self.rows = []                  # (local datetime, identity epoch), oldest first
+        self.rows = []                  # (local datetime, identity epoch, byte offset), oldest first
         self.pending_from = None        # index of the first row since the last beacon for this lift
         self.problem = None             # set when nothing more in this session can be trusted
         self.rolled_back = False
@@ -143,7 +204,7 @@ class Session:
         self.pending_from = None
         self.rolled_back = True
 
-    def feed(self, line, allow_row=True):
+    def feed(self, line, allow_row=True, offset=0):
         kind, tod, detail = classify(line, self.lift)
         if kind == "none":
             return
@@ -175,7 +236,7 @@ class Session:
         self.cur = cand
         if kind == "row":
             if self.proved and allow_row:
-                self.rows.append((cand, self.identity_epoch))
+                self.rows.append((cand, self.identity_epoch, offset))
                 if self.pending_from is None:
                     self.pending_from = len(self.rows) - 1
                 if self.pending_from > KEEP:            # keep KEEP confirmed rows before the pending ones
@@ -187,7 +248,7 @@ class Session:
             self.pending_from = None                    # every row so far is confirmed after
             if len(self.rows) > KEEP:
                 del self.rows[:len(self.rows) - KEEP]
-        elif kind == "beacon_other" or (kind == "break" and "wrong board on " in detail):
+        elif conflict(kind, detail):
             if self.pending_from is not None:          # rows since the last beacon for this lift are suspect
                 del self.rows[self.pending_from:]
             # An older confirmed row may still document STALE history, but
@@ -237,11 +298,31 @@ class LogState:
     def __init__(self, path, lift, tz):
         self.path, self.lift, self.tz = path, str(lift), tz
         self.barrier = ()                   # (device, inode, size) at the last observed wall clock rollback
+        self.start = ()                     # no startup restriction for historical parsing
         self.full_reads = 0
         self.reset()
 
+    def watch_start(self):
+        """Remember the original EOF even when the first scan happens much later."""
+        try:
+            with open(self.path, "rb") as fh:
+                self._boundary(fh, os.fstat(fh.fileno()))
+        except OSError:
+            self.start = None               # fence the first observable file
+
+    def _boundary(self, fh, st):
+        self.start = _version(st)[:3]
+        fh.seek(max(0, st.st_size - TAIL))
+        self.before_start = fh.read(min(st.st_size, TAIL))
+
+    def _same_start(self, fh, st):
+        if not self.start or self.start[:2] != (st.st_dev, st.st_ino) or st.st_size < self.start[2]:
+            return False
+        fh.seek(self.start[2] - len(self.before_start))
+        return fh.read(len(self.before_start)) == self.before_start
+
     def reset(self):
-        self.identity = self.pos = self.session = None
+        self.identity = self.pos = self.session = self.last_complete_at = None
         self.header_at = self.partial = None
         self.problem = "not read yet"
 
@@ -302,6 +383,8 @@ class LogState:
                 return self._read(fh, os.fstat(fh.fileno()), max_bytes, foreground)
         except (OSError, ValueError, OverflowError) as exc:
             self.reset()
+            if self.start != ():
+                self.start = None
             self.problem = "no capture log" if isinstance(exc, OSError) else "invalid timestamp in log"
             return True
 
@@ -312,8 +395,14 @@ class LogState:
         if self.barrier is None or (self.barrier and
                                     (self.barrier[:2] != (st.st_dev, st.st_ino) or size < self.barrier[2])):
             self.barrier = _version(st)[:3]
-        if self.pos is not None and not self._continued(fh, st):
+        replaced = self.pos is not None and not self._continued(fh, st)
+        if self.start != () and (replaced or not self._same_start(fh, st)):
+            self._boundary(fh, st)
+            replaced = True
+        if replaced:
             self.reset()
+            if self.barrier != ():
+                self.barrier = _version(st)[:3]
         if foreground and size - (self.pos or 0) > SYNC_BYTES:
             return False                    # leave larger reads entirely to the worker
         if self.pos is None:
@@ -340,10 +429,11 @@ class LogState:
         data = data[:end]
         cutoff = self.barrier[2] if self.barrier[:2] == self.identity else 0
         for raw in data.split(b"\n")[:-1]:
+            self.last_complete_at = self.pos
             if raw.startswith(HEADER_BYTES):
                 self._start(self.pos, raw + b"\n")
             elif self.session is not None and self.session.problem is None:
-                self.session.feed(raw.rstrip(b"\r").decode("utf-8", "replace"), self.pos >= cutoff)
+                self.session.feed(raw.rstrip(b"\r").decode("utf-8", "replace"), self.pos >= cutoff, self.pos)
             self.pos += len(raw) + 1
         # Save the actual bytes parsed, not a second read which could be newer.
         self.tail = (self.tail + data[-TAIL:])[-TAIL:]
@@ -368,7 +458,7 @@ class LogState:
         except OSError:
             return False
 
-    def answer(self, sample_ms):
+    def answer(self, sample_ms, *, mode="history"):
         """(fields, why) at the sample instant; why is '' unless UNKNOWN."""
         if self.problem:
             return dict(UNKNOWN), self.problem
@@ -390,10 +480,17 @@ class LogState:
                                    "the session start (%s) - a day with no line, a clock set back across midnight "
                                    "or a touched file; the dates cannot be proven" % (
                                        mtime.strftime("%Y-%m-%d %H:%M:%S"), s.cur.strftime("%Y-%m-%d %H:%M:%S")))
-        for dt, epoch in reversed(s.rows):
+        for dt, epoch, offset in reversed(s.rows):
             utc_ms = int(round(dt.replace(tzinfo=self.tz).astimezone(timezone.utc).timestamp() * 1000))
             if utc_ms <= sample_ms:
                 age_ms = sample_ms - utc_ms                     # whole milliseconds, never rounded first
+                if mode != "history" and self.start and offset < self.start[2] and age_ms < STALE_MS:
+                    # Only an ST that actually ends the file can be dated
+                    # as fresh in a retrospective read. A later marker, even
+                    # in the same second, cannot refresh an earlier row.
+                    # HTTP requires an observed append in every case.
+                    if mode == "publish" or self.partial or offset != self.last_complete_at:
+                        return dict(UNKNOWN), "waiting for a new proven ST since opening this log"
                 if epoch != s.identity_epoch and age_ms < STALE_MS:
                     return dict(UNKNOWN), "no proven ST since the conflicting board identity"
                 return {"last_valid_st_at": iso_utc(utc_ms), "last_valid_st_age_s": age_ms / 1000.0,
@@ -406,7 +503,7 @@ class LogState:
 
 
 def parse(path, lift, tz):
-    """A fresh, fully read state - what a newly started Viewer sees."""
+    """A fresh historical read, without the HTTP startup restriction."""
     st = LogState(path, lift, tz)
     while not st.refresh(8 << 20):
         pass
@@ -433,6 +530,9 @@ class Tracker:
         self.root = root
         self.tz = tz or datetime.now().astimezone().tzinfo
         self.states = {n: LogState(os.path.join(root, "capture_lift_%d.log" % n), n, self.tz) for n in lifts}
+        self.mode = "history"
+        for state in self.states.values():
+            state.watch_start()
         self.lock = threading.Lock()
         self.step, self.period = step_bytes, period_s
         self.background = background
@@ -451,6 +551,16 @@ class Tracker:
     def _refresh(self, n):
         with self.lock:
             return self.states[n].refresh(self.step)
+
+    def begin_reporting(self, publish):
+        """Keep raw historical queries separate from Viewer reports. Once
+        serving HTTP, never fall back to diagnostic reads in this Tracker."""
+        with self.lock:
+            if self.mode == "publish":
+                return False
+            prior = self.mode
+            self.mode = "publish" if publish else "diagnostic"
+            return self.mode != prior
 
     def clock_rollback(self):
         """Reject pre-rollback ST rows even if the logs have been quiet."""
@@ -499,6 +609,6 @@ class Tracker:
                 state = self.states[n]
                 if self.background and not state.refresh(foreground=True):
                     return dict(UNKNOWN), "the log is still being read"
-                return state.answer(sample_ms)
+                return state.answer(sample_ms, mode=self.mode)
             except Exception as e:                      # never break the Viewer over this
                 return dict(UNKNOWN), "error: %r" % e
