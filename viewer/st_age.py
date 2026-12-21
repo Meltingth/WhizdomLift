@@ -11,10 +11,11 @@ A valid ST row (log_lift.py writes it after its own validation):
   - a complete line (ends in a newline); board_ms fits in uint32; the mask is
     13 hex digits; the pin list is exactly the pins the mask says are closed
   - in the newest session ("===== capture started YYYY-MM-DD HH:MM:SS  lift=<n> ...")
-  - preceded in that session by a "--- FW ... LIFT=<n> ... ---" beacon with no
-    link lost / rebound / searching / busy / wrong board in between, and not
-    followed by a beacon for another lift or a wrong-board marker before the next
-    beacon for this lift
+  - preceded in that session by a "--- FW ... LIFT=<n> HH:MM:SS ---" beacon
+    with exactly one complete, terminal LIFT field. A marker glued to another
+    line cannot prove identity. A torn session start requires a new header.
+  - no link loss, rebound, search, busy or wrong board since that beacon
+  - no conflicting identity before the next beacon for this lift
 
 Dating (rows carry only HH:MM:SS.mmm):
   - Every stamped line is dated FORWARD from the session header, which carries the
@@ -52,7 +53,7 @@ HEADER = re.compile(r"^===== capture started (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)  l
 STOPPED = re.compile(r"^===== capture stopped (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
 LINK_LOST = re.compile(r"^--- link lost (\d\d:\d\d:\d\d): .* ---$")
 MARK = re.compile(r"^--- (.*) (\d\d:\d\d:\d\d) ---$")
-BEACON = re.compile(r"^FW \S+.*\bLIFT=(\d+)\b")
+BEACON = re.compile(r"FW \S+(?:[ \t]+\S+)*[ \t]+LIFT=([0-9]+)")
 BREAKS = ("rebound to ", "searching for Lift", "wrong board on ")
 BUSY = " is held by another program"
 HEADER_BYTES = b"===== capture started"  # same boundary as lift_now.parse, even for damaged headers
@@ -98,7 +99,14 @@ def row_of(line):
 def classify(line, lift):
     """(kind, seconds since midnight or None, detail) for one complete line after the header.
 
-    kinds: row, beacon_ok, beacon_other, break, lost, mark, stopped, header, none."""
+    kinds: row, beacon_ok, beacon_other, break, lost, mark, stopped, header, torn, none."""
+    r = row_of(line)
+    if r:
+        return "row", r[0], None
+    # A missing LF can glue an identity change to a row or marker. Never
+    # interpret the suffix as an independent beacon or use its timestamp.
+    if line.find("--- ", 1) >= 0 or line.find("===== capture", 1) >= 0:
+        return "torn", None, None
     if line.startswith("====="):
         if HEADER.match(line):
             return "header", None, None
@@ -106,9 +114,6 @@ def classify(line, lift):
         if m:
             return "stopped", None, datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
         return "none", None, None
-    r = row_of(line)
-    if r:
-        return "row", r[0], None
     m = LINK_LOST.match(line)
     if m:
         h, mi, s = map(int, m.group(1).split(":"))
@@ -117,17 +122,24 @@ def classify(line, lift):
     if m:
         h, mi, s = map(int, m.group(2).split(":"))
         if h > 23 or mi > 59 or s > 59:
-            return "none", None, None
+            return ("torn" if line.startswith("--- FW ") else "none"), None, None
         tod, body = h * 3600 + mi * 60 + s, m.group(1)
         if body.startswith("FW "):
-            b = BEACON.match(body)
+            b = BEACON.fullmatch(body)
             if not b or body.count("LIFT=") != 1:
                 return "beacon_other", tod, None
             return ("beacon_ok" if b.group(1) == str(lift) else "beacon_other"), tod, b.group(1)
         if body.startswith(BREAKS) or BUSY in body:
             return "break", tod, body
         return "mark", tod, None
+    if line.startswith("--- FW "):
+        return "torn", None, None
     return "none", None, None
+
+
+def partial_marker(raw):
+    """A plain unfinished ST is harmless until LF. A joined marker is not."""
+    return raw.find(b"---", 1) >= 0 or raw.find(b"=====", 1) >= 0
 
 
 def conflict(kind, detail):
@@ -156,13 +168,23 @@ def position_lines(fh, size, lift, limit, header_info, idle=None):
     data = fh.read(size - start)
     if not whole and start > off + len(raw):
         data = data.partition(b"\n")[2]
+    records = data.split(b"\n")
+    if partial_marker(records.pop()):
+        return [], True
     proved = False
     pending = []
-    for i, b in enumerate(data.split(b"\n")[:-1]):
+    for i, b in enumerate(records):
         if idle is not None and i % 512 == 0:
             idle.wait()
         line = b.rstrip(b"\r").decode("utf-8", "replace")
         kind, _, detail = classify(line, lift)
+        if kind == "torn":
+            # No reliable time for a gap. Do not join motion across the tear
+            # or give lift_now the data prefix of a corrupt line.
+            lines = [header] if whole else []
+            pending.clear()
+            proved = False
+            continue
         if kind == "row":
             if not proved:
                 continue
@@ -204,9 +226,21 @@ class Session:
         self.pending_from = None
         self.rolled_back = True
 
+    def lose_identity(self):
+        if self.pending_from is not None:
+            del self.rows[self.pending_from:]
+        # An older confirmed row may document STALE history, but only a
+        # new proven ST can establish VALID after a conflict.
+        self.identity_epoch += 1
+        self.pending_from = None
+        self.proved = False
+
     def feed(self, line, allow_row=True, offset=0):
         kind, tod, detail = classify(line, self.lift)
         if kind == "none":
+            return
+        if kind == "torn":
+            self.lose_identity()
             return
         if kind == "header":
             self.problem = "a session header inside the session"
@@ -249,13 +283,7 @@ class Session:
             if len(self.rows) > KEEP:
                 del self.rows[:len(self.rows) - KEEP]
         elif conflict(kind, detail):
-            if self.pending_from is not None:          # rows since the last beacon for this lift are suspect
-                del self.rows[self.pending_from:]
-            # An older confirmed row may still document STALE history, but
-            # only a new proven ST can establish VALID after this conflict.
-            self.identity_epoch += 1
-            self.pending_from = None
-            self.proved = False
+            self.lose_identity()
         elif kind in ("break", "lost"):
             self.proved = False
 
@@ -276,13 +304,15 @@ def _scan_header(fh, size, budget):
         fh.seek(start)
         buf = fh.read(end - start) + carry
         i = buf.rfind(HEADER_BYTES)
-        while i >= 0:
-            if start + i >= size - budget and (start + i == 0 or (i > 0 and buf[i - 1:i] == b"\n")):
-                nl = buf.find(b"\n", i)
-                if nl < 0 or nl - i >= TAIL:
-                    return None, None
-                return start + i, buf[i:nl + 1]
-            i = buf.rfind(HEADER_BYTES, 0, i)
+        if i >= 0 and start + i >= size - budget and (i > 0 or start == 0):
+            # If i == 0 in a later chunk, defer to the overlap for the
+            # preceding byte. Never skip a torn header for an older session.
+            if i and buf[i - 1:i] != b"\n":
+                return None, None
+            nl = buf.find(b"\n", i)
+            if nl < 0 or nl - i >= TAIL:
+                return None, None
+            return start + i, buf[i:nl + 1]
         carry = buf[:TAIL]                  # a header split across chunks is found next time
         end = start
     return None, None
@@ -430,7 +460,9 @@ class LogState:
         cutoff = self.barrier[2] if self.barrier[:2] == self.identity else 0
         for raw in data.split(b"\n")[:-1]:
             self.last_complete_at = self.pos
-            if raw.startswith(HEADER_BYTES):
+            if raw.find(HEADER_BYTES, 1) >= 0:
+                self.session, self.problem = None, "torn session header, waiting for a complete new session"
+            elif raw.startswith(HEADER_BYTES):
                 self._start(self.pos, raw + b"\n")
             elif self.session is not None and self.session.problem is None:
                 self.session.feed(raw.rstrip(b"\r").decode("utf-8", "replace"), self.pos >= cutoff, self.pos)
@@ -442,7 +474,9 @@ class LogState:
     def _current_stat(self):
         # A partial ST cannot count, but it need not hide the last complete
         # row. A partial session/identity marker is ambiguous until complete.
-        if self.partial is None or (self.partial and not self.partial[:1].isdigit()):
+        if self.partial is None:
+            return None
+        if self.partial and (not self.partial[:1].isdigit() or partial_marker(self.partial)):
             return None
         with open(self.path, "rb") as fh:
             st = os.fstat(fh.fileno())

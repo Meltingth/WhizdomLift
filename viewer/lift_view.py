@@ -10,7 +10,9 @@ in history beyond the most recent 256 KiB without delaying the current position.
 GET /api/now also says when each lift last sent a valid ST row (st_age.py):
 st_sampled_at (UTC, the instant of "now"), and per lift last_valid_st_at,
 last_valid_st_age_s and st_freshness (VALID < 90 s <= STALE, UNKNOWN when the
-time cannot be proven). After a restart VALID requires a new receipt, even
+time cannot be proven). Ambiguous lift IDs or markers attached to unfinished
+rows invalidate identity for both motion and ST. A torn session header
+requires a new intact session. After a restart VALID requires a new receipt, even
 when the last line in the log is a recent ST. Direct retrospective reads
 before serving can date that terminal ST but cannot certify continuity.
 
@@ -125,12 +127,17 @@ def revision(fh, n):
     """
     s = os.fstat(fh.fileno())
     size = s.st_size
-    head = fh.read(4096)
-    fh.seek(max(len(head), size - 4096))
-    key = (s.st_dev, s.st_ino, size, s.st_mtime_ns, hashlib.sha256(head + fh.read(4096)).digest())
+    # An append after fstat belongs to the next revision. Never include
+    # those bytes in this key or in the tail used to check a split header.
+    head = fh.read(min(size, 4096))
+    last = max(len(head), size - 4096)
+    fh.seek(last)
+    key = (s.st_dev, s.st_ino, size, s.st_mtime_ns, hashlib.sha256(head + fh.read(size - last)).digest())
     prior = _headers.get(n)
     if prior:
         old, (off, raw), tail = prior
+        # Only carry a *verified* header across appends. An earlier scan
+        # may have caught a rewrite before the new header was available.
         if off is None and old == key:
             return key, (None, None)
         if off is not None and old[:2] == key[:2] and old[2] <= size <= off + st_age.READ_BUDGET:
@@ -141,13 +148,20 @@ def revision(fh, n):
                     return key, (off, raw)
                 if 0 < size - old[2] <= st_age.SYNC_BYTES:
                     fh.seek(old[2] - len(tail))
-                    end = fh.read(size - old[2] + len(tail))
-                    if end.startswith(tail) and st_age.HEADER_BYTES not in end:
+                    count = size - old[2] + len(tail)
+                    end = fh.read(count)
+                    # Include the unfinished line. A header can be split
+                    # across writes, even without a leading LF.
+                    if (len(end) == count and end.startswith(tail)
+                            and st_age.HEADER_BYTES not in end[tail.rfind(b"\n") + 1:]):
                         _headers[n] = (key, (off, raw), end[-st_age.TAIL:])
                         return key, (off, raw)
     info = st_age._scan_header(fh, size, st_age.READ_BUDGET)
-    fh.seek(max(0, size - st_age.TAIL))
-    _headers[n] = (key, info, fh.read(st_age.TAIL))
+    count = min(size, st_age.TAIL)
+    fh.seek(size - count)
+    tail = fh.read(count)
+    if len(tail) == count:
+        _headers[n] = (key, info, tail)
     return key, info
 
 
@@ -168,6 +182,14 @@ def read_window(n, size):
         return st_age.position_lines(fh, key[2], n, size, info, idle)
 
 
+def _yield_history(frame, event, arg):
+    # Returning None limits this to function entry, never per-line tracing.
+    # Only pause in the lock-free parser. Library calls such as strptime
+    # can hold a lock that the foreground reader also needs.
+    if not _history_idle.is_set() and (frame.f_globals is vars(ln) or frame.f_globals is vars(ln.cs)):
+        _history_idle.wait()
+
+
 def position(n, now, *, history=False):
     """The same validation and debounce for recent positions and older stops."""
     path = "capture_lift_%d.log" % n
@@ -175,7 +197,17 @@ def position(n, now, *, history=False):
     size = 1 << 20 if history else TAIL_BYTES
     while True:
         lines, whole = read_window(n, size)
-        pos, more = ln.analyse(lines, n, now, written, 6, size)
+        # Keep yielding after identity validation, while lift_now decodes
+        # the same large window. It has no idle callback. Only the history
+        # thread cooperates here, outside locks, without replacing a debugger.
+        cooperate = history and sys.gettrace() is None
+        if cooperate:
+            sys.settrace(_yield_history)
+        try:
+            pos, more = ln.analyse(lines, n, now, written, 6, size)
+        finally:
+            if cooperate:
+                sys.settrace(None)
         if not history or whole or not more or size >= ln.MAX_TAIL_BYTES:
             break
         size = min(size * 4, ln.MAX_TAIL_BYTES)
