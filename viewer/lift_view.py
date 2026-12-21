@@ -5,6 +5,13 @@
 Serves only 127.0.0.1. Reads the capture logs the way lift_now does (no serial
 port, no process table) and recomputes at most every EVERY_S seconds, and only
 while somebody is looking (each page poll asks for it).
+
+GET /api/now also says when each lift last sent a valid ST row (st_age.py):
+st_sampled_at (UTC, the instant of "now"), and per lift last_valid_st_at,
+last_valid_st_age_s and st_freshness (VALID < 90 s <= STALE, UNKNOWN when the
+time cannot be proven). Everything else is unchanged.
+
+LIFT_VIEW_ROOT points it at another folder of capture logs (the tests use it).
 """
 import json
 import os
@@ -15,16 +22,19 @@ import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-ROOT = "D:/WhizdomLift"
-sys.path.insert(0, ROOT)
+ROOT = os.environ.get("LIFT_VIEW_ROOT", "D:/WhizdomLift")
+CODE = os.environ.get("LIFT_VIEW_CODE", ROOT)     # where lift_now / lift_decode live
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, CODE)
+sys.path.insert(0, HERE)
 os.chdir(ROOT)                                    # lift_now reads relative paths
 import lift_now as ln                             # noqa: E402
+import st_age                                     # noqa: E402
 from lift_decode import SERVICE_LIFTS, TOP_CODE, floor_label   # noqa: E402
 
 HOST, PORT = "127.0.0.1", 8765
 LIFTS = [1, 2, 3, 5]
 EVERY_S = 2.0
-HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def top_code(n):
@@ -89,16 +99,38 @@ def one(n, now):
     return r, True
 
 
+_st = st_age.Tracker(ROOT)
+_st_why = {}
+
+
+def clock_ms():
+    return int(time.time() * 1000)
+
+
 def snapshot():
-    now = datetime.now()
+    # One instant for the whole report: "now" (local, to the second) and
+    # st_sampled_at (UTC, to the millisecond) are the same moment, and every
+    # lift's ST age is measured against it.
+    sample_ms = clock_ms()
+    now = datetime.fromtimestamp(sample_ms // 1000).replace(microsecond=sample_ms % 1000 * 1000)
     t0 = time.time()
     lifts, read = [], 0
     for n in LIFTS:
         r, fresh = one(n, now)
         read += fresh
+        r = dict(r)
+        st, why = _st.for_lift(n, sample_ms)
+        r.update(st)
+        if _st_why.get(n) != why:                  # say why a lift is UNKNOWN, once per change
+            _st_why[n] = why
+            if why:
+                try:                               # a hidden window may have no usable console
+                    print("Lift %d ST time unknown: %s" % (n, why), flush=True)
+                except (OSError, ValueError, AttributeError):
+                    pass
         lifts.append(r)
-    return {"now": ln.stamp(now), "took_s": round(time.time() - t0, 2), "read": read,
-            "lifts": lifts}
+    return {"now": ln.stamp(now), "st_sampled_at": st_age.iso_utc(sample_ms),
+            "took_s": round(time.time() - t0, 2), "read": read, "lifts": lifts}
 
 
 def current():
