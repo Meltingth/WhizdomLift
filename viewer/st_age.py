@@ -22,10 +22,10 @@ Dating (rows carry only HH:MM:SS.mmm):
     next day; one less than 10 min "ahead" across midnight (23:59:58 after 00:00:02)
     is the clock set back a little; any other step back is the PC clock set back
     (same day); any other step forward is time passing.
-  - That chain is wrong only if a whole day passed with no line at all, or the
-    clock was set back across midnight. Either makes the chain's date for the
-    newest line disagree with the file's modification time (the logger is
-    line-buffered, so mtime is the time of its last line). The chain is accepted
+  - Every visible clock rollback discards earlier ST evidence. A quiet log can
+    miss a rollback, so the Viewer also records file offsets when its own wall
+    clock goes back. Only subsequent ST rows can restore freshness.
+  - The inferred date may be wrong after a long silence. The chain is accepted
     only when its newest line agrees with mtime; otherwise the lift is UNKNOWN.
   - mtime is only that check: it never dates a row. A beacon, a marker, a new
     request, the HTTP time or a touched mtime can therefore never make an old row
@@ -33,17 +33,16 @@ Dating (rows carry only HH:MM:SS.mmm):
 
 The newest session header is looked for within READ_BUDGET bytes from the end;
 further back, or for another lift, the answer is UNKNOWN. The session is read
-once from its header, then only what is appended (verified: the 4 KB before the
-old end are unchanged); a shorter, replaced or rewritten file is read again from
-scratch. A fresh reader and an incremental one feed the same lines through the
-same rules, so they give the same answer.
+once from its header, then only what is appended. Verify file identity, the
+session header and the 4 KiB before the cursor on every continuation. This
+assumes an append-only logger and cannot detect arbitrary edits in the middle.
 """
-import hashlib
 import os
 import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 
 ROW = re.compile(r"^(\d\d):(\d\d):(\d\d)\.(\d{3}) {2,}(\d{1,10}) {2}([0-9A-Fa-f]{13}) {2}(-|D\d+(?:,D\d+)*)$")
 HEADER = re.compile(r"^===== capture started (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)  lift=(\S+)  port=.* =====$")
@@ -53,7 +52,7 @@ MARK = re.compile(r"^--- (.*) (\d\d:\d\d:\d\d) ---$")
 BEACON = re.compile(r"^FW \S+.*\bLIFT=(\d+)\b")
 BREAKS = ("rebound to ", "searching for Lift", "wrong board on ")
 BUSY = " is held by another program"
-HEADER_BYTES = b"===== capture started "
+HEADER_BYTES = b"===== capture started"  # same boundary as lift_now.parse, even for damaged headers
 
 UINT32 = 4294967295
 DIG_FIRST, NPINS = 2, 52            # mask bit i is pin D(2+i); a clear bit is a closed contact
@@ -64,6 +63,7 @@ MTIME_BEHIND_S = 2                  # ... and lead it by rounding only
 READ_BUDGET = 64 << 20              # the session header must be within this many bytes of the end
 CHUNK = 1 << 20
 TAIL = 4096
+SYNC_BYTES = 16 << 10               # maximum new bytes to parse on the HTTP path
 KEEP = 8                            # newest confirmed rows kept (a few may postdate a sample)
 STALE_MS = 90000
 UNKNOWN = {"last_valid_st_at": None, "last_valid_st_age_s": None, "st_freshness": "UNKNOWN"}
@@ -71,6 +71,11 @@ UNKNOWN = {"last_valid_st_at": None, "last_valid_st_age_s": None, "st_freshness"
 
 def closed_pins(mask):
     return [DIG_FIRST + i for i in range(NPINS) if not (mask >> i) & 1]
+
+
+@lru_cache(maxsize=1024)
+def pin_text(mask_hex):
+    return ",".join("D%d" % p for p in closed_pins(int(mask_hex, 16))) or "-"
 
 
 def row_of(line):
@@ -82,8 +87,7 @@ def row_of(line):
     h, m, s, frac, ms = int(h), int(m), int(s), int(frac), int(ms)
     if h > 23 or m > 59 or s > 59 or ms > UINT32:
         return None
-    want = ",".join("D%d" % p for p in closed_pins(int(mask_hex, 16))) or "-"
-    if pins != want:
+    if pins != pin_text(mask_hex):
         return None
     return h * 3600 + m * 60 + s + frac / 1000.0, ms
 
@@ -128,11 +132,18 @@ class Session:
         self.lift = str(lift)
         self.cur = header_dt            # date-time of the newest stamped line so far
         self.proved = False             # a beacon for this lift since the last break
-        self.rows = []                  # local datetimes of proven rows, oldest first
+        self.identity_epoch = 0         # advances at each conflicting board identity
+        self.rows = []                  # (local datetime, identity epoch), oldest first
         self.pending_from = None        # index of the first row since the last beacon for this lift
         self.problem = None             # set when nothing more in this session can be trusted
+        self.rolled_back = False
 
-    def feed(self, line):
+    def rollback(self):
+        self.rows.clear()
+        self.pending_from = None
+        self.rolled_back = True
+
+    def feed(self, line, allow_row=True):
         kind, tod, detail = classify(line, self.lift)
         if kind == "none":
             return
@@ -142,6 +153,8 @@ class Session:
         if kind == "stopped":
             if abs((detail - self.cur).total_seconds()) > MTIME_AHEAD_S:
                 self.problem = "the session's stop time disagrees with its lines - the dates cannot be proven"
+            if detail < self.cur.replace(microsecond=0):
+                self.rollback()
             self.cur = max(self.cur, detail)
             self.proved = False
             return
@@ -152,10 +165,17 @@ class Session:
             cand += timedelta(days=1)   # midnight passed
         elif delta > 86400 - BACK_ACROSS_S:
             cand -= timedelta(days=1)   # the clock was set back a little, across midnight
-        self.cur = cand                 # any other step back: the clock was set back, same day
+        if cand < self.cur:
+            # Markers omit milliseconds. A marker in the same second as a
+            # preceding ST is consistent with normal forward progress.
+            if kind != "row" and -1 < delta < 0:
+                cand = self.cur
+            else:
+                self.rollback()
+        self.cur = cand
         if kind == "row":
-            if self.proved:
-                self.rows.append(cand)
+            if self.proved and allow_row:
+                self.rows.append((cand, self.identity_epoch))
                 if self.pending_from is None:
                     self.pending_from = len(self.rows) - 1
                 if self.pending_from > KEEP:            # keep KEEP confirmed rows before the pending ones
@@ -170,6 +190,9 @@ class Session:
         elif kind == "beacon_other" or (kind == "break" and "wrong board on " in detail):
             if self.pending_from is not None:          # rows since the last beacon for this lift are suspect
                 del self.rows[self.pending_from:]
+            # An older confirmed row may still document STALE history, but
+            # only a new proven ST can establish VALID after this conflict.
+            self.identity_epoch += 1
             self.pending_from = None
             self.proved = False
         elif kind in ("break", "lost"):
@@ -179,23 +202,33 @@ class Session:
 def find_header(path, size, budget=READ_BUDGET):
     """(offset of the newest session header line, its bytes) within budget, else (None, None)."""
     with open(path, "rb") as fh:
-        end, carry = size, b""
-        floor = max(0, size - budget - 1)               # one byte more: the newline before a header at the edge
-        while end > floor:
-            start = max(floor, end - CHUNK)
-            fh.seek(start)
-            buf = fh.read(end - start) + carry
-            i = buf.rfind(HEADER_BYTES)
-            while i >= 0:
-                if (i == 0 and start == 0) or (i > 0 and buf[i - 1:i] == b"\n"):
-                    nl = buf.find(b"\n", i)
-                    if nl < 0:
-                        return None, None              # the header line itself is not complete yet
-                    return start + i, buf[i:nl].rstrip(b"\r")
-                i = buf.rfind(HEADER_BYTES, 0, i)
-            carry = buf[:len(HEADER_BYTES) + 256]       # a header split across chunks is found next time
-            end = start
+        off, raw = _scan_header(fh, size, budget)
+        return off, raw.rstrip(b"\r\n") if raw else None
+
+
+def _scan_header(fh, size, budget):
+    """Read backwards on the same open file used to consume the session."""
+    end, carry = size, b""
+    floor = max(0, size - budget - 1)       # one extra byte only to check the preceding newline
+    while end > floor:
+        start = max(floor, end - CHUNK)
+        fh.seek(start)
+        buf = fh.read(end - start) + carry
+        i = buf.rfind(HEADER_BYTES)
+        while i >= 0:
+            if start + i >= size - budget and (start + i == 0 or (i > 0 and buf[i - 1:i] == b"\n")):
+                nl = buf.find(b"\n", i)
+                if nl < 0 or nl - i >= TAIL:
+                    return None, None
+                return start + i, buf[i:nl + 1]
+            i = buf.rfind(HEADER_BYTES, 0, i)
+        carry = buf[:TAIL]                  # a header split across chunks is found next time
+        end = start
     return None, None
+
+
+def _version(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
 
 
 class LogState:
@@ -203,87 +236,137 @@ class LogState:
 
     def __init__(self, path, lift, tz):
         self.path, self.lift, self.tz = path, str(lift), tz
+        self.barrier = ()                   # (device, inode, size) at the last observed wall clock rollback
+        self.full_reads = 0
         self.reset()
 
     def reset(self):
-        self.ino = self.pos = self.tail = self.session = None
+        self.identity = self.pos = self.session = None
+        self.header_at = self.partial = None
         self.problem = "not read yet"
 
-    full_reads = 0                                      # times the session was read from its header
-
-    def _hash_before(self, end):
-        with open(self.path, "rb") as fh:
-            lo = max(0, end - TAIL)
-            fh.seek(lo)
-            return hashlib.sha256(fh.read(end - lo)).hexdigest()
-
-    def refresh(self, max_bytes=None):
-        """Bring the state up to date with the file, reading at most max_bytes past the
-        header in this call. Returns True when every complete line has been read."""
+    def clock_rollback(self):
+        # Preserve this boundary through a full re-read, including when the
+        # worker hasn't reached the old end or is partway through an ST line.
+        if self.session:
+            self.session.rollback()
         try:
-            st = os.stat(self.path)
+            self.barrier = _version(os.stat(self.path))[:3]
         except OSError:
+            self.barrier = None             # use the next observable end
+
+    def _continued(self, fh, st):
+        if self.identity != (st.st_dev, st.st_ino) or st.st_size < self.pos:
+            return False
+        if self.header_at is not None and st.st_size - self.header_at > READ_BUDGET:
+            return False
+        fh.seek(self.header_at - 1 if self.header_at else 0)
+        if fh.read(len(self.header)) != self.header:
+            return False
+        fh.seek(self.pos - len(self.tail))
+        return fh.read(len(self.tail)) == self.tail
+
+    def _await_header(self, fh, size):
+        # The old session may have grown beyond the read budget. Watch for
+        # the next header without searching 64 MiB on every append. Leave
+        # any unfinished line at the cursor so a split header can recover.
+        self.problem = "no complete session header within the last %d MiB of the log" % (READ_BUDGET >> 20)
+        fh.seek(0)
+        self.header = fh.read(min(size, TAIL))
+        start = max(0, size - TAIL)
+        fh.seek(start)
+        tail = fh.read(size - start)
+        end = tail.rfind(b"\n") + 1
+        if start and not end:               # not a header: single line longer than TAIL
+            end = len(tail)
+        self.pos, self.tail = start + end, tail[:end]
+
+    def _start(self, off, raw):
+        if len(raw) > TAIL:
+            raise ValueError("overlong header")
+        self.header_at, self.header = off, b"\n" + raw if off else raw
+        h = HEADER.match(raw.rstrip(b"\r\n").decode("utf-8", "replace"))
+        if not h:
+            self.session, self.problem = None, "the newest session header cannot be read"
+        elif h.group(2) != self.lift:
+            self.session, self.problem = None, "the newest session is for lift=%s, not %s" % (h.group(2), self.lift)
+        else:
+            self.session = Session(self.lift, datetime.strptime(h.group(1), "%Y-%m-%d %H:%M:%S"))
+            self.problem = None
+
+    def refresh(self, max_bytes=None, *, foreground=False):
+        """Read complete lines from one file handle. Foreground work is bounded
+        even if a rotation or rewrite would require finding the header again."""
+        try:
+            with open(self.path, "rb") as fh:
+                return self._read(fh, os.fstat(fh.fileno()), max_bytes, foreground)
+        except (OSError, ValueError, OverflowError) as exc:
             self.reset()
-            self.problem = "no capture log"
+            self.problem = "no capture log" if isinstance(exc, OSError) else "invalid timestamp in log"
             return True
+
+    def _read(self, fh, st, max_bytes, foreground):
         size = st.st_size
-        if self.pos is not None:
-            try:
-                same = st.st_ino == self.ino and size >= self.pos and self._hash_before(self.pos) == self.tail
-            except OSError:
-                same = False
-            if not same:
-                self.reset()                            # replaced, shortened or rewritten: start over
+        # A replacement may be a copy of the old log. A truncation moves
+        # the end behind the old boundary. Require a subsequent ST in both.
+        if self.barrier is None or (self.barrier and
+                                    (self.barrier[:2] != (st.st_dev, st.st_ino) or size < self.barrier[2])):
+            self.barrier = _version(st)[:3]
+        if self.pos is not None and not self._continued(fh, st):
+            self.reset()
+        if foreground and size - (self.pos or 0) > SYNC_BYTES:
+            return False                    # leave larger reads entirely to the worker
         if self.pos is None:
             self.full_reads += 1
-            off, line = find_header(self.path, size, READ_BUDGET)
-            self.ino = st.st_ino
+            off, raw = _scan_header(fh, size, READ_BUDGET)
+            self.identity = st.st_dev, st.st_ino
             if off is None:
-                self.session, self.problem = None, ("no complete session header within the last %d MB of the log"
-                                                    % (READ_BUDGET >> 20))
-                self.pos, self.tail = size, self._hash_before(size)
+                self._await_header(fh, size)
                 return True
-            h = HEADER.match(line.decode("utf-8", "replace"))
-            if not h:
-                self.session, self.problem = None, "the newest session header cannot be read"
-            elif h.group(2) != self.lift:
-                self.session, self.problem = None, "the newest session is for lift=%s, not %s" % (h.group(2), self.lift)
-            else:
-                self.session = Session(self.lift, datetime.strptime(h.group(1), "%Y-%m-%d %H:%M:%S"))
-                self.problem = None
-            self.pos = off + len(line) + 1
+            self._start(off, raw)
+            self.pos, self.tail = off + len(raw), raw
         left = size - self.pos
-        if left <= 0:
-            self.tail = self._hash_before(self.pos)
-            return True
         want = left if max_bytes is None else min(left, max_bytes)
-        with open(self.path, "rb") as fh:
-            fh.seek(self.pos)
-            data = fh.read(want)
-        nl = data.rfind(b"\n")
-        if nl < 0:
-            if want < left:                             # one line longer than a whole step: not a log line
-                self.session, self.problem = None, "an over-long line in the log"
-                self.pos = size
-            self.tail = self._hash_before(self.pos)
+        fh.seek(self.pos)
+        data = fh.read(want)
+        if len(data) != want:
+            raise OSError("short read")
+        end = data.rfind(b"\n") + 1
+        if not end and want < left:
+            self.reset()
+            self.problem = "an over-long line in the log"
             return True
-        data = data[:nl + 1]
+        self.partial = data[end:] if want == left else None
+        data = data[:end]
+        cutoff = self.barrier[2] if self.barrier[:2] == self.identity else 0
         for raw in data.split(b"\n")[:-1]:
-            line = raw.rstrip(b"\r").decode("utf-8", "replace")
-            if line.startswith("===== capture started") and HEADER.match(line):
-                self.reset()                            # a newer session began: read it from its header
-                return self.refresh(max_bytes)
-            if self.session is not None and self.session.problem is None:
-                self.session.feed(line)
-        self.pos += len(data)
-        self.tail = self._hash_before(self.pos)
-        return want >= left
+            if raw.startswith(HEADER_BYTES):
+                self._start(self.pos, raw + b"\n")
+            elif self.session is not None and self.session.problem is None:
+                self.session.feed(raw.rstrip(b"\r").decode("utf-8", "replace"), self.pos >= cutoff)
+            self.pos += len(raw) + 1
+        # Save the actual bytes parsed, not a second read which could be newer.
+        self.tail = (self.tail + data[-TAIL:])[-TAIL:]
+        return want == left
+
+    def _current_stat(self):
+        # A partial ST cannot count, but it need not hide the last complete
+        # row. A partial session/identity marker is ambiguous until complete.
+        if self.partial is None or (self.partial and not self.partial[:1].isdigit()):
+            return None
+        with open(self.path, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if st.st_size != self.pos + len(self.partial) or not self._continued(fh, st):
+                return None
+            if fh.read(len(self.partial)) != self.partial:
+                return None
+            return st if _version(os.stat(self.path)) == _version(st) else None
 
     def caught_up(self):
         try:
-            return self.pos is not None and os.path.getsize(self.path) - self.pos < (1 << 16)
+            return self._current_stat() is not None
         except OSError:
-            return True
+            return False
 
     def answer(self, sample_ms):
         """(fields, why) at the sample instant; why is '' unless UNKNOWN."""
@@ -294,10 +377,11 @@ class LogState:
             return dict(UNKNOWN), "no session"
         if s.problem:
             return dict(UNKNOWN), s.problem
-        if not self.caught_up():
-            return dict(UNKNOWN), "the log is still being read"
         try:
-            mtime = datetime.fromtimestamp(os.stat(self.path).st_mtime_ns / 1e9, self.tz).replace(tzinfo=None)
+            st = self._current_stat()
+            if st is None:
+                return dict(UNKNOWN), "the log changed or is still being read"
+            mtime = datetime.fromtimestamp(st.st_mtime_ns / 1e9, self.tz).replace(tzinfo=None)
         except OSError:
             return dict(UNKNOWN), "no capture log"
         gap = (mtime - s.cur).total_seconds()
@@ -306,12 +390,16 @@ class LogState:
                                    "the session start (%s) - a day with no line, a clock set back across midnight "
                                    "or a touched file; the dates cannot be proven" % (
                                        mtime.strftime("%Y-%m-%d %H:%M:%S"), s.cur.strftime("%Y-%m-%d %H:%M:%S")))
-        for dt in reversed(s.rows):
+        for dt, epoch in reversed(s.rows):
             utc_ms = int(round(dt.replace(tzinfo=self.tz).astimezone(timezone.utc).timestamp() * 1000))
             if utc_ms <= sample_ms:
                 age_ms = sample_ms - utc_ms                     # whole milliseconds, never rounded first
+                if epoch != s.identity_epoch and age_ms < STALE_MS:
+                    return dict(UNKNOWN), "no proven ST since the conflicting board identity"
                 return {"last_valid_st_at": iso_utc(utc_ms), "last_valid_st_age_s": age_ms / 1000.0,
                         "st_freshness": "VALID" if age_ms < STALE_MS else "STALE"}, ""
+        if s.rolled_back and not s.rows:
+            return dict(UNKNOWN), "no proven ST row at or before the sample instant since clock rollback"
         if s.rows:
             return dict(UNKNOWN), "no proven ST row at or before the sample instant"
         return dict(UNKNOWN), "no proven ST row in the current session"
@@ -348,10 +436,13 @@ class Tracker:
         self.lock = threading.Lock()
         self.step, self.period = step_bytes, period_s
         self.background = background
+        self.initial_scan = threading.Event()
         self._busy = 0                                  # requests in progress: the reader waits for them
         self._busy_lock = threading.Lock()
         if background:
             threading.Thread(target=self._run, name="st_age", daemon=True).start()
+        else:
+            self.initial_scan.set()
 
     @property
     def full_reads(self):
@@ -360,6 +451,12 @@ class Tracker:
     def _refresh(self, n):
         with self.lock:
             return self.states[n].refresh(self.step)
+
+    def clock_rollback(self):
+        """Reject pre-rollback ST rows even if the logs have been quiet."""
+        with self.lock:
+            for state in self.states.values():
+                state.clock_rollback()
 
     def hold(self):
         """with tracker.hold(): ... - the background reader pauses while a request is built,
@@ -390,6 +487,7 @@ class Tracker:
                         self._yield()
                 except Exception:
                     pass
+            self.initial_scan.set()
             time.sleep(self.period)
 
     def for_lift(self, n, sample_ms):
@@ -398,6 +496,9 @@ class Tracker:
                 pass
         with self.lock:
             try:
-                return self.states[n].answer(sample_ms)
+                state = self.states[n]
+                if self.background and not state.refresh(foreground=True):
+                    return dict(UNKNOWN), "the log is still being read"
+                return state.answer(sample_ms)
             except Exception as e:                      # never break the Viewer over this
                 return dict(UNKNOWN), "error: %r" % e

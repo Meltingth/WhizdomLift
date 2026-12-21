@@ -371,8 +371,7 @@ ok([by[k]["st_freshness"] for k in (1, 2, 3, 5)] == ["VALID", "STALE", "UNKNOWN"
 ok(by[1]["last_valid_st_age_s"] == 89.999 and by[2]["last_valid_st_age_s"] == 90.0 and by[5]["last_valid_st_age_s"] == 0.5,
    "ages are whole milliseconds of the one sample instant", [by[k]["last_valid_st_age_s"] for k in (1, 2, 5)])
 ok(by[3]["last_valid_st_at"] is None and by[3]["last_valid_st_age_s"] is None, "UNKNOWN: both null")
-ok(all(set(x) - {"last_valid_st_at", "last_valid_st_age_s", "st_freshness"} == set(x) - {"last_valid_st_at", "last_valid_st_age_s", "st_freshness"}
-       and {"last_valid_st_at", "last_valid_st_age_s", "st_freshness"} <= set(x) for x in snap["lifts"]),
+ok(all({"last_valid_st_at", "last_valid_st_age_s", "st_freshness"} <= set(x) for x in snap["lifts"]),
    "every lift carries the three new fields")
 ok(not any("st_unknown_reason" in x for x in snap["lifts"]), "no other new field in the JSON")
 
@@ -428,7 +427,7 @@ ok(head.startswith(b"HTTP/1.0 200") and b"application/json" in head and json.loa
 base_src = None
 try:
     base_src = subprocess.run(["git", "-C", REPO, "show", "b7c9b01:viewer/lift_view.py"], capture_output=True,
-                              text=True, check=True).stdout
+                              encoding="utf-8", check=True).stdout
 except Exception as e:
     print("baseline not readable from git: %r" % e)
 ok(bool(base_src), "the baseline Viewer (b7c9b01) is available for the old/new comparison - a skipped comparison is a failure")

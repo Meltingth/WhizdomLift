@@ -3,8 +3,9 @@
     python lift_view.py            # then open http://127.0.0.1:8765
 
 Serves only 127.0.0.1. Reads the capture logs the way lift_now does (no serial
-port, no process table) and recomputes at most every EVERY_S seconds, and only
-while somebody is looking (each page poll asks for it).
+port, no process table). Polls reuse the whole report for up to EVERY_S seconds
+while its inputs are unchanged. A single worker fills
+in history beyond the most recent 256 KiB without delaying the current position.
 
 GET /api/now also says when each lift last sent a valid ST row (st_age.py):
 st_sampled_at (UTC, the instant of "now"), and per lift last_valid_st_at,
@@ -18,6 +19,7 @@ layers.
 
 LIFT_VIEW_ROOT points it at another folder of capture logs (the tests use it).
 """
+import hashlib
 import json
 import os
 import re
@@ -89,44 +91,163 @@ JUMP_S = 2.0                                      # wall clock moving this much 
 _clock = {"wall": None, "mono": None}
 
 
-def clock_jumped():
+def clock_jumped(w, m):
     """True when the system clock was set since the last check (wall time moved
     differently from monotonic time). Cached values made before that cannot be
     trusted against the new clock, so both cache layers are dropped."""
-    w, m = wall(), mono()
     last_w, last_m = _clock["wall"], _clock["mono"]
     _clock["wall"], _clock["mono"] = w, m
     if last_w is None:
         return False
-    return abs((w - last_w) - (m - last_m)) > JUMP_S
+    drift = (w - last_w) - (m - last_m)
+    if w < last_w or drift < -JUMP_S:
+        _st.clock_rollback()
+        return True
+    return drift > JUMP_S
 
 
 REFRESH_S = 10.0                                  # recompute a quiet lift at least this often
-AGES = ("for_s", "last_heard_age_s", "as_of_age_s", "last_line_age_s")
-_per_lift = {}                                    # n -> (log size, computed at, result)
+TAIL_BYTES = 256 << 10
+_per_lift = {}
 
 
-def one(n, now):
-    """status() for one lift, recomputed only when its log grew or REFRESH_S passed.
-
-    In between, the age fields are advanced by the time since it was computed,
-    so a parked lift's "for" keeps counting without re-reading the log."""
+def version(n):
+    """Guard cached positions against rotation, truncation and in-place rewrites."""
     try:
-        size = os.path.getsize("capture_lift_%d.log" % n)
+        with open("capture_lift_%d.log" % n, "rb") as fh:
+            s = os.fstat(fh.fileno())
+            head = fh.read(4096)
+            fh.seek(max(len(head), s.st_size - 4096))
+            return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns,
+                    hashlib.sha256(head + fh.read(4096)).digest())
     except OSError:
-        size = -1
-    t = mono()                                    # cache age on the monotonic clock
-    hit = _per_lift.get(n)
-    if hit and hit[0] == size and t - hit[1] < REFRESH_S:
-        r = dict(hit[2])
-        for k in AGES:
-            if r.get(k) is not None:
-                r[k] = round(r[k] + (t - hit[1]), 1)
-        return r, False
-    try:
-        r = ln.status(n, quick=True, now=now, tail_bytes=1 << 20, stops=6)
-    except Exception as e:                         # show it, keep serving
-        r = {"lift": n, "live": False, "problems": ["error: %r" % e]}
+        return None
+
+
+def recent(n, now):
+    """Use lift_now on the recent window. Defer its 1/4/16 MiB history search."""
+    path = "capture_lift_%d.log" % n
+    written = ln.cs.written_ago(path, now)
+    lines, whole = ln.read_tail(path, TAIL_BYTES)
+    pos, more = ln.analyse(lines, n, now, written, 6, TAIL_BYTES)
+    return {"lift": n, "verdict": None, "verdict_notes": [], "live": False, **pos}, more and not whole
+
+
+def aged(entry, rev, t, now, *, rechecked=False):
+    """Advance only a verified, unchanged log. Re-read at time-dependent edges."""
+    if not entry or entry[0] != rev:
+        return None
+    elapsed = t - entry[1]
+    r = dict(entry[2])
+    if elapsed < 0 or (elapsed >= REFRESH_S and not rechecked) or r.get("last_line_age_s", 0) < 0.3:
+        return None                         # a new position may be settling
+    if r.get("hearing") and r["last_heard_age_s"] + elapsed >= ln.cs.STALE_SECS:
+        return None                         # closed stretch may now be silent
+    if r.get("live"):
+        r["as_of"] = ln.stamp(now)
+    for key in ("last_line_age_s", "last_heard_age_s", "for_s" if r.get("live") else "as_of_age_s"):
+        if r.get(key) is not None:
+            r[key] = round(r[key] + elapsed, 1)
+    return r
+
+
+class History:
+    """One slow scan at a time. Coalesce requests by lift and drop obsolete work."""
+
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.pending = {}
+        self.active = None
+        self.ready = {}
+        self.epoch = 0
+        self.worker = None
+
+    def clear(self):
+        with self.condition:
+            self.epoch += 1
+            self.pending.clear()
+            self.ready.clear()
+
+    def request(self, n, rev, t, now):
+        with self.condition:
+            key = (self.epoch, n, rev)
+            if self.active != key:
+                self.pending[n] = (key, t, now)
+                if self.worker is None:
+                    self.worker = threading.Thread(target=self.run, daemon=True, name="viewer-history")
+                    self.worker.start()
+                self.condition.notify()
+
+    def get(self, n, rev):
+        with self.condition:
+            result = self.ready.get(n)
+            if result and result[0] == rev:
+                return result
+            self.ready.pop(n, None)
+
+    def run(self):
+        # Let all four ST readers catch up before competing for CPU on history.
+        _st.initial_scan.wait()
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: self.pending)
+                n = next(iter(self.pending))
+                self.active, t, now = self.pending.pop(n)
+                epoch, _, rev = self.active
+            result = None
+            try:
+                if version(n) == rev:
+                    # The parser holds the GIL for many small operations. Yield
+                    # often enough for the HTTP thread to resume after file I/O.
+                    # This affects only the isolated Viewer interpreter.
+                    interval = sys.getswitchinterval()
+                    try:
+                        sys.setswitchinterval(min(interval, 0.0005))
+                        deep = ln.status(n, quick=True, now=now, tail_bytes=1 << 20, stops=6)
+                    finally:
+                        sys.setswitchinterval(interval)
+                    if version(n) == rev:
+                        result = (rev, t, deep)
+            except Exception:
+                # A failed backfill cannot replace the verified recent position.
+                # A subsequent refresh will retry with the latest log.
+                pass
+            with self.condition:
+                if result and epoch == self.epoch:
+                    self.ready[n] = result
+                self.active = None
+
+
+_history = History()
+
+
+def one(n, now, rev, t):
+    deep = _history.get(n, rev)
+    entry = _per_lift.get(n)
+    if deep and (not entry or entry[0] != rev or entry[1] <= deep[1]):
+        entry = deep
+    r = aged(entry, rev, t, now)
+    fresh = r is None
+    if fresh:
+        try:
+            if rev is None:
+                r = {"lift": n, "verdict": "NO LOG", "verdict_notes": [], "live": False,
+                     "problems": ["no capture_lift_%d.log" % n]}
+            else:
+                r, more = recent(n, now)
+                if more:
+                    # Keep proven stops on a quiet refresh only if both the file
+                    # and current state still agree with the deep read.
+                    full = aged(deep, rev, t, now, rechecked=True)
+                    keys = ("last_line", "last_heard", "hearing", "live", "code", "running", "safety_closed")
+                    if full and all(full.get(k) == r.get(k) for k in keys):
+                        r = full
+                    else:
+                        _history.request(n, rev, t, now)
+            _per_lift[n] = (rev, t, r)
+        except Exception as e:                    # show it, keep serving
+            r = {"lift": n, "live": False, "problems": ["error: %r" % e]}
+    r = dict(r)
     r["top"] = top_code(n)
     r["ticks"] = TICKS[n]
     code = r.get("code")
@@ -135,8 +256,7 @@ def one(n, now):
         lo, hi = floor_label(code - 1, n), floor_label(code + 1, n)
         if lo and hi:
             r["floor"] = "%s–%s" % (lo.split("/")[-1], hi.lstrip("~").split("/")[0])
-    _per_lift[n] = (size, t, r)
-    return r, True
+    return r, fresh
 
 
 _st = st_age.Tracker(ROOT, lifts=LIFTS, step_bytes=256 << 10)
@@ -147,19 +267,23 @@ def clock_ms():
     return int(wall() * 1000)
 
 
-def snapshot():
+def snapshot(sample_ms=None):
     # One instant for the whole report: "now" (local, to the second) and
     # st_sampled_at (UTC, to the millisecond) are the same moment, and every
     # lift's ST age is measured against it.
-    sample_ms = clock_ms()
+    if sample_ms is None:
+        sample_ms = clock_ms()
     now = datetime.fromtimestamp(sample_ms // 1000).replace(microsecond=sample_ms % 1000 * 1000)
     t0 = mono()
     lifts, read = [], 0
     for n in LIFTS:
-        r, fresh = one(n, now)
+        rev = version(n)
+        r, fresh = one(n, now, rev, t0)
         read += fresh
-        r = dict(r)
         st, why = _st.for_lift(n, sample_ms)
+        if rev is None or rev != version(n):
+            _per_lift.pop(n, None)
+            st, why = st_age.UNKNOWN, "log absent or changed while building the report"
         r.update(st)
         if _st_why.get(n) != why:                  # say why a lift is UNKNOWN, once per change
             _st_why[n] = why
@@ -174,14 +298,27 @@ def snapshot():
 
 
 def current():
-    with _lock:
-        if clock_jumped():
+    with _lock, _st.hold():
+        started, sample = mono(), clock_ms()
+        if clock_jumped(sample / 1000, started):
             _cache["t"] = None
             _per_lift.clear()
-        if _cache["t"] is None or mono() - _cache["t"] >= EVERY_S:
-            with _st.hold():                      # the ST reader pauses while the report is built
-                _cache["body"] = json.dumps(snapshot()).encode("utf-8")
-            _cache["t"] = mono()
+            _history.clear()
+        versions = tuple(version(n) for n in LIFTS)
+        if (_cache["t"] is not None and started - _cache["t"] < EVERY_S
+                and versions == _cache["versions"]):
+            # Same size, mtime and end blocks need not mean the session header
+            # in the middle survived. Verify proven ST at its ORIGINAL sample.
+            if all(_st.for_lift(n, _cache["sample"])[0] == fields
+                   for n, fields in _cache["proof"].items()):
+                return _cache["body"]
+            _per_lift.clear()
+            _history.clear()
+        report = snapshot(sample)
+        proof = {r["lift"]: {k: r[k] for k in st_age.UNKNOWN}
+                 for r in report["lifts"] if r["st_freshness"] != "UNKNOWN"}
+        _cache.update(t=started, versions=versions, sample=sample, proof=proof,
+                      body=json.dumps(report).encode("utf-8"))
         return _cache["body"]
 
 

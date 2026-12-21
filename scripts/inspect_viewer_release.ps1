@@ -1,26 +1,14 @@
 <#
 .SYNOPSIS
-  Read-only inspection of an installed Viewer release, its Scheduled Task and its listener.
-  For the owner to run ELEVATED; it changes nothing.
-
+  Inspect an installed Viewer without changing its files, permissions, task or processes.
 .DESCRIPTION
-  Answers, with evidence, which code serves the Viewer port:
-    - the task: name, action, working directory, principal, triggers, last run, running instance PID;
-    - the process listening on 127.0.0.1:<Port> and its parent chain (name, PID, start, path, command line, owner);
-    - the manifest's SHA-256 against the expected value;
-    - the SHA-256 of every file in the release folder, compared with the manifest's list when it has one;
-    - the import / path lines of the launcher;
-    - the ACLs (SDDL) of the release root, the release folder and every file - the values a rollback must restore.
+  Provide a separately verified manifest SHA-256. The existing release has 34 files.
+  Only the private report is written, in an existing directory outside Git and the
+  releases. Its task XML, paths, command line and ACLs must stay private.
 
-  Every command here only reads: Get-*, Export-ScheduledTask (prints XML), Get-FileHash, Get-Acl,
-  Get-NetTCPConnection, Get-CimInstance and the Task Scheduler COM GetRunningTasks.
-  Nothing is started, stopped, registered, written or re-permissioned. The only file written is the
-  report, in -OutDir, which must be outside any git checkout (operational data stays out of Git).
-
-.EXAMPLE
-  powershell -NoProfile -ExecutionPolicy Bypass -File inspect_viewer_release.ps1 `
-     -TaskName <task> -ReleaseRoot <folder holding the releases> -ReleaseId <id> `
-     -ManifestSha256 <expected> -Port 8765 -OutDir <folder outside git>
+  Exit 0 = PASS, 1 = FAIL (evidence conflicts), 2 = BLOCKED (cannot establish evidence).
+  Inspection alone does not authorize switching a release. Review the pinned launcher,
+  module hashes, task XML and ACLs before considering a change.
 #>
 param(
     [Parameter(Mandatory)][string]$TaskName,
@@ -28,155 +16,222 @@ param(
     [Parameter(Mandatory)][string]$ReleaseId,
     [Parameter(Mandatory)][string]$ManifestSha256,
     [Parameter(Mandatory)][int]$Port,
-    [Parameter(Mandatory)][string]$OutDir
+    [Parameter(Mandatory)][string]$OutDir,
+    [string]$TaskPath = '\',
+    [ValidateRange(34,1024)][int]$ExpectedFileCount = 34
 )
-$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Stop'
+$lines = [Collections.Generic.List[string]]::new()
+function Record([string]$Message) { $lines.Add($Message) }
 
-# the report must not land in a git checkout
-$probe = (Resolve-Path -LiteralPath $OutDir -ErrorAction SilentlyContinue)
-if (-not $probe) { Write-Error "OutDir does not exist: $OutDir"; exit 2 }
-$d = $probe.Path
-while ($d) {
-    if (Test-Path -LiteralPath (Join-Path $d '.git')) { Write-Error "OutDir is inside a git checkout ($d) - choose a folder outside Git"; exit 2 }
-    $parent = Split-Path -Parent $d
-    if ($parent -eq $d) { break }
-    $d = $parent
+function Require([bool]$Valid, [string]$Reason) {
+    if (-not $Valid) { throw [IO.InvalidDataException]::new($Reason) }
 }
 
-$stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-$out = Join-Path $probe.Path "viewer_release_inspect_$stamp.txt"
-$lines = New-Object System.Collections.Generic.List[string]
-function Say([string]$s) { $lines.Add($s); Write-Host $s }
-function Section([string]$s) { Say ''; Say ('=' * 8 + " $s " + '=' * 8) }
-
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-    [Security.Principal.WindowsBuiltInRole]::Administrator)
-Say "inspect_viewer_release  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')  elevated=$isAdmin  user=$env:USERNAME"
-if (-not $isAdmin) { Say 'WARNING: not elevated - the task, the process owner and the release folder may be unreadable' }
-
-# ---- task ---------------------------------------------------------------------------------
-Section "Scheduled Task $TaskName"
-try {
-    $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-    Say "path        : $($t.TaskPath)$($t.TaskName)"
-    Say "state       : $($t.State)"
-    Say "principal   : user=$($t.Principal.UserId) group=$($t.Principal.GroupId) logon=$($t.Principal.LogonType) runlevel=$($t.Principal.RunLevel)"
-    foreach ($a in $t.Actions) {
-        Say "action      : execute=$($a.Execute)"
-        Say "              arguments=$($a.Arguments)"
-        Say "              workdir=$($a.WorkingDirectory)"
-    }
-    foreach ($tr in $t.Triggers) {
-        Say ("trigger     : {0} delay={1} repeat={2}" -f $tr.CimClass.CimClassName, $tr.Delay, $tr.Repetition.Interval)
-    }
-    $i = Get-ScheduledTaskInfo -TaskName $TaskName -TaskPath $t.TaskPath -ErrorAction SilentlyContinue
-    if ($i) { Say "last run    : $($i.LastRunTime) result=$($i.LastTaskResult) next=$($i.NextRunTime) missed=$($i.NumberOfMissedRuns)" }
-    Say '--- task XML ---'
-    (Export-ScheduledTask -TaskName $TaskName -TaskPath $t.TaskPath) -split "`r?`n" | ForEach-Object { Say $_ }
-} catch { Say "NOT READABLE: $($_.Exception.Message)" }
-
-Section 'Running task instances (EnginePID)'
-try {
-    $svc = New-Object -ComObject Schedule.Service
-    $svc.Connect()
-    $found = $false
-    foreach ($r in $svc.GetRunningTasks(1)) {
-        if ($r.Name -eq $TaskName) { Say "instance    : path=$($r.Path) enginePID=$($r.EnginePID) action=$($r.CurrentAction)"; $found = $true }
-    }
-    if (-not $found) { Say 'no running instance of this task' }
-} catch { Say "NOT READABLE: $($_.Exception.Message)" }
-
-# ---- listener -----------------------------------------------------------------------------
-Section "Listener on port $Port"
-$listeners = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
-if (-not $listeners) { Say 'nothing listens on this port' }
-foreach ($l in $listeners) {
-    Say "listen      : $($l.LocalAddress):$($l.LocalPort) owner pid=$($l.OwningProcess)"
-    $procId = $l.OwningProcess
-    $depth = 0
-    while ($procId -and $depth -lt 6) {
-        $p = Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue
-        if (-not $p) { Say "  pid $procId : not found"; break }
-        $o = Invoke-CimMethod -InputObject $p -MethodName GetOwner -ErrorAction SilentlyContinue
-        $owner = if ($o -and $o.ReturnValue -eq 0) { "$($o.Domain)\$($o.User)" } else { "unreadable (rc=$($o.ReturnValue))" }
-        Say ("  {0}pid {1} {2} started={3} session={4} owner={5}" -f ('  ' * $depth), $p.ProcessId, $p.Name, $p.CreationDate, $p.SessionId, $owner)
-        Say ("  {0}  path={1}" -f ('  ' * $depth), $p.ExecutablePath)
-        Say ("  {0}  cmd={1}" -f ('  ' * $depth), $p.CommandLine)
-        $procId = $p.ParentProcessId
-        $depth++
-    }
+function Assert-OrdinaryItem($Item) {
+    Require (-not ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) "Reparse point: $($Item.FullName)"
 }
 
-# ---- manifest and files ------------------------------------------------------------------
-$rel = Join-Path $ReleaseRoot $ReleaseId
-$man = Join-Path $ReleaseRoot "release-$ReleaseId.json"
-Section 'Manifest'
-try {
-    $h = (Get-FileHash -LiteralPath $man -Algorithm SHA256 -ErrorAction Stop).Hash
-    Say "manifest    : $man"
-    Say "sha256      : $h"
-    Say ("expected    : {0}  -> {1}" -f $ManifestSha256.ToUpper(), $(if ($h -eq $ManifestSha256.ToUpper()) { 'MATCH' } else { 'MISMATCH' }))
-    $json = Get-Content -LiteralPath $man -Raw | ConvertFrom-Json
-} catch { Say "NOT READABLE: $($_.Exception.Message)"; $json = $null }
+function Get-ExpectedFiles {
+    # Pin the same bytes that will be parsed, including any UTF-8 BOM.
+    [byte[]]$bytes = [IO.File]::ReadAllBytes($manifestPath)
+    $digest = [Security.Cryptography.SHA256]::Create()
+    try { $hash = [BitConverter]::ToString($digest.ComputeHash($bytes)).Replace('-', '') }
+    finally { $digest.Dispose() }
+    Record "manifest $manifestPath SHA-256=$hash"
+    Require ($hash -eq $ManifestSha256) 'manifest SHA-256 mismatch'
 
-# a manifest with a list of {path, sha256} (any of a few key spellings) is compared file by file
-$expect = @{}
-if ($json) {
-    $lists = @($json.files, $json.Files, $json.entries) | Where-Object { $_ }
-    foreach ($lst in $lists) {
-        foreach ($e in @($lst)) {
-            $pth = @($e.path, $e.Path, $e.name, $e.file) | Where-Object { $_ } | Select-Object -First 1
-            $sha = @($e.sha256, $e.SHA256, $e.Sha256, $e.hash) | Where-Object { $_ } | Select-Object -First 1
-            if ($pth -and $sha) { $expect[($pth -replace '/', '\').TrimStart('\')] = $sha.ToUpper() }
+    # The framework JSON reader preserves the outer array and repeated keys.
+    # ConvertFrom-Json alone can silently collapse duplicate names.
+    Add-Type -AssemblyName System.Runtime.Serialization
+    $doc = [xml]::new()
+    try {
+        $skip = if ($bytes[0] -eq 0xef -and $bytes[1] -eq 0xbb -and $bytes[2] -eq 0xbf) { 3 } else { 0 }
+        $reader = [Runtime.Serialization.Json.JsonReaderWriterFactory]::CreateJsonReader(
+            $bytes, $skip, ($bytes.Length - $skip), [Xml.XmlDictionaryReaderQuotas]::Max)
+        try { $doc.Load($reader) } finally { $reader.Close() }
+    } catch { Require $false "Invalid manifest JSON: $($_.Exception.Message)" }
+
+    $list = $doc.DocumentElement
+    if ($list.GetAttribute('type') -eq 'object') {
+        $lists = @($list.ChildNodes | Where-Object { $_.LocalName -in 'files','entries' })
+        Require ($lists.Count -eq 1) 'Missing or ambiguous manifest list'
+        $list = $lists[0]
+    }
+    Require ($list.GetAttribute('type') -in 'array','object') 'Invalid manifest list'
+    $expected = @{}
+    foreach ($entry in $list.ChildNodes) {
+        if ($list.GetAttribute('type') -eq 'array') {
+            Require ($entry.GetAttribute('type') -eq 'object') 'Invalid manifest entry'
+            $names = @($entry.ChildNodes | Where-Object { $_.LocalName -in 'file','path','name','relativePath' })
+            $hashes = @($entry.ChildNodes | Where-Object { $_.LocalName -in 'sha256','hash' })
+            Require ($names.Count -eq 1 -and $hashes.Count -eq 1 -and
+                $names[0].GetAttribute('type') -eq 'string' -and
+                $hashes[0].GetAttribute('type') -eq 'string') 'Missing or ambiguous path/hash'
+            $name = $names[0].InnerText
+            $sha = $hashes[0].InnerText
+        } else {
+            # Also accept the legacy files map. Non-XML names use the "item" attribute.
+            Require ($entry.GetAttribute('type') -eq 'string') 'Expected path-to-hash map'
+            $name = if ($entry.HasAttribute('item')) { $entry.GetAttribute('item') } else { $entry.LocalName }
+            $sha = $entry.InnerText
         }
+        $name = $name.Replace('/', '\')
+        Require ($name -notmatch '[:\x00-\x1f]|(^|\\)(\.{0,2})(\\|$)|[. ](\\|$)') "Invalid relative name: $name"
+        Require ($sha -match '\A[0-9a-f]{64}\z') "Invalid file SHA-256: $name"
+        Require (-not $expected.ContainsKey($name)) "Duplicate manifest entry: $name"
+        $expected[$name] = $sha
     }
-    if ($json.files -is [pscustomobject]) {                       # {"files": {"a.py": "<sha>"}}
-        foreach ($pp in $json.files.PSObject.Properties) { $expect[($pp.Name -replace '/', '\')] = "$($pp.Value)".ToUpper() }
-    }
-    Say "manifest lists $($expect.Count) file hash(es)"
+    Require ($expected.Count -eq $ExpectedFileCount) "Manifest count $($expected.Count), expected $ExpectedFileCount"
+    Require ($expected.ContainsKey('run_viewer.py')) 'Manifest lacks the launcher'
+    return $expected
 }
 
-Section "Release files ($rel)"
-try {
-    $files = @(Get-ChildItem -LiteralPath $rel -Recurse -File -Force -ErrorAction Stop)
-    Say "count       : $($files.Count)"
-    $bad = 0
-    foreach ($f in $files) {
-        $relp = $f.FullName.Substring($rel.Length).TrimStart('\')
-        $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
-        $cmp = ''
-        if ($expect.Count) {
-            if (-not $expect.ContainsKey($relp)) { $cmp = '  NOT IN MANIFEST'; $bad++ }
-            elseif ($expect[$relp] -ne $h) { $cmp = '  MISMATCH'; $bad++ }
-            else { $cmp = '  ok' }
+function Save-AclEvidence([string]$Path) {
+    $sddl = (Get-Acl -LiteralPath $Path -ErrorAction Stop).Sddl
+    if (-not $sddl) { throw "No ACL: $Path" }
+    Record "SDDL $Path $sddl"
+}
+
+function Compare-ReleaseTree([string]$Directory, [hashtable]$Remaining) {
+    foreach ($item in Get-ChildItem -LiteralPath $Directory -Force -ErrorAction Stop) {
+        Assert-OrdinaryItem $item
+        Save-AclEvidence $item.FullName
+        if ($item.PSIsContainer) {
+            Compare-ReleaseTree $item.FullName $Remaining
+            continue
         }
-        Say ("{0}  {1,8}  {2}{3}" -f $h, $f.Length, $relp, $cmp)
+        $key = $item.FullName.Substring($release.Length + 1)
+        Require ($Remaining.ContainsKey($key)) "Unexpected file: $key"
+        $actual = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+        if (-not $actual) { throw "Cannot hash $key" }
+        Record "$key $($item.Length) $actual"
+        Require ($actual -eq $Remaining[$key]) "File SHA-256 mismatch: $key"
+        $Remaining.Remove($key)
     }
-    if ($expect.Count) {
-        $have = $files | ForEach-Object { $_.FullName.Substring($rel.Length).TrimStart('\') }
-        foreach ($k in $expect.Keys) { if ($have -notcontains $k) { Say "MISSING     : $k"; $bad++ } }
-        Say "compare     : $bad difference(s) against the manifest"
-    }
-} catch { Say "NOT READABLE: $($_.Exception.Message)" }
-
-Section 'Launcher import and path lines (run_viewer.py)'
-foreach ($cand in @((Join-Path $rel 'run_viewer.py'))) {
-    if (Test-Path -LiteralPath $cand) {
-        Select-String -LiteralPath $cand -Pattern 'import|sys\.path|chdir|environ|LIFT_VIEW|ROOT|CODE|8765|127\.0\.0\.1|serve' |
-            ForEach-Object { Say ("{0,4}: {1}" -f $_.LineNumber, $_.Line) }
-    } else { Say "not found: $cand" }
 }
 
-Section 'ACLs (SDDL) - what a rollback must restore'
-foreach ($x in @($ReleaseRoot, $rel, $man)) {
-    try { Say "$x"; Say "  $((Get-Acl -LiteralPath $x -ErrorAction Stop).Sddl)" } catch { Say "  NOT READABLE: $($_.Exception.Message)" }
+function Test-TaskIdentity {
+    $lookup = @{TaskName=$TaskName; TaskPath=$TaskPath; ErrorAction='Stop'}
+    $tasks = @(Get-ScheduledTask @lookup)
+    Require ($tasks.Count -eq 1) 'Expected exactly one task'
+    $task = $tasks[0]
+    Record "Task $($task.TaskPath)$($task.TaskName) state=$($task.State)"
+    Require ($task.TaskPath -eq $TaskPath -and $task.TaskName -eq $TaskName -and
+        $task.State -eq 'Running') 'Task identity or state mismatch'
+    $info = Get-ScheduledTaskInfo @lookup
+    Record "Last run $($info.LastRunTime) result=$($info.LastTaskResult) next=$($info.NextRunTime)"
+    $xml = Export-ScheduledTask @lookup
+    if (-not $xml -or ([xml]$xml).DocumentElement.LocalName -ne 'Task') { throw 'Task XML unavailable' }
+    Record $xml
+
+    $principal = $task.Principal
+    $ownerSid = 'S-1-5-19'
+    Require ($principal.UserId -in $ownerSid,'LOCAL SERVICE','NT AUTHORITY\LOCAL SERVICE' -and
+        -not $principal.GroupId -and $principal.LogonType -eq 'ServiceAccount') 'Task principal mismatch'
+    Require (@($task.Triggers).Count -eq 1) 'Expected one boot trigger'
+    $boot = $task.Triggers[0]
+    Require ($boot.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' -and $boot.Enabled -eq $true -and
+        $boot.Delay -eq 'PT20S' -and $boot.Repetition.Interval -eq 'PT5M') 'Task trigger mismatch'
+    Require (@($task.Actions).Count -eq 1) 'Expected one action'
+    $action = $task.Actions[0]
+    $exe = $action.Execute
+    $argsExpected = '-I -B -S "' + $launcher + '"'
+    Record "Execute $exe Arguments $($action.Arguments) WorkingDirectory $($action.WorkingDirectory)"
+    Require ($exe -match '^[A-Z]:\\.*\\python\.exe$' -and $action.Arguments -ceq $argsExpected -and
+        $action.WorkingDirectory -eq $release) 'Task action mismatch'
+
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $running = @($scheduler.GetRunningTasks(1) | Where-Object { $_.Path -eq "$TaskPath$TaskName" })
+    Require ($running.Count -eq 1) 'Expected one matching task instance'
+    $instance = $running[0]
+    Record "Instance $($instance.Path) action=$($instance.CurrentAction) engine=$($instance.EnginePID)"
+    Require ($instance.Name -eq $TaskName -and $instance.State -eq 4 -and
+        $instance.CurrentAction -eq $exe) 'Running task action mismatch'
+
+    $listeners = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop)
+    Require ($listeners.Count -eq 1) 'Expected exactly one listener'
+    $listener = $listeners[0]
+    $procId = [int]$listener.OwningProcess
+    Record "Listener $($listener.LocalAddress):$($listener.LocalPort) pid=$procId"
+    Require ($listener.LocalAddress -eq '127.0.0.1' -and $listener.LocalPort -eq $Port -and
+        $procId -gt 0 -and $instance.EnginePID -eq $procId) 'Listener or task engine mismatch'
+
+    $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction Stop
+    $owner = Invoke-CimMethod -InputObject $proc -MethodName GetOwnerSid -ErrorAction Stop
+    if ($null -eq $owner.ReturnValue -or $owner.ReturnValue -ne 0 -or -not $owner.Sid) {
+        throw 'Process owner unavailable'
+    }
+    Record "Process $($proc.ExecutablePath) owner=$($owner.Sid) session=$($proc.SessionId) started=$($proc.CreationDate)"
+    Record "Command $($proc.CommandLine)"
+    $commands = @('"' + $exe + '" ' + $argsExpected)
+    if ($exe -notmatch '\s') { $commands += "$exe $argsExpected" }
+    Require ($proc.ProcessId -eq $procId -and $proc.SessionId -eq 0 -and $owner.Sid -eq $ownerSid -and
+        $proc.ExecutablePath -eq $exe -and $proc.CommandLine -cin $commands) 'Process identity mismatch'
+    Require ($proc.CreationDate -and $info.LastRunTime -and
+        [math]::Abs(($proc.CreationDate - $info.LastRunTime).TotalSeconds) -le 5) 'Task start time mismatch'
+
+    $schedule = Get-CimInstance Win32_Service -Filter "Name='Schedule'" -ErrorAction Stop
+    $parentId = [int]$proc.ParentProcessId
+    Require ($schedule.State -eq 'Running' -and $parentId -gt 0 -and
+        $schedule.ProcessId -eq $parentId) 'Expected the scheduler service as parent'
+    $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$parentId" -ErrorAction Stop
+    Record "Scheduler parent $parentId started=$($parent.CreationDate)"
+    Require ($parent.ProcessId -eq $parentId -and $parent.CreationDate -and
+        $parent.CreationDate -le $proc.CreationDate) 'Parent PID unavailable or reused'
 }
+
+$out = $null
 try {
-    Get-ChildItem -LiteralPath $rel -Recurse -Force -ErrorAction Stop | ForEach-Object {
-        Say ("{0}  {1}" -f $_.FullName.Substring($rel.Length).TrimStart('\'), (Get-Acl -LiteralPath $_.FullName).Sddl)
+    Record "Viewer inspection $(Get-Date -Format o)"
+    Require ($ReleaseId -match '\A[A-Za-z0-9_-]+\z' -and $ManifestSha256 -match '\A[0-9a-f]{64}\z' -and
+        $Port -ge 1 -and $Port -le 65535 -and $TaskName -notmatch '[\\/*?\[\]]' -and
+        $TaskPath -match '\A\\(?:[^\\/*?\[\]]+\\)*\z') 'Invalid inspection parameters'
+    $root = Get-Item -LiteralPath $ReleaseRoot -Force
+    $dir = Get-Item -LiteralPath $OutDir -Force
+    Require ($root -is [IO.DirectoryInfo] -and $dir -is [IO.DirectoryInfo]) 'Expected existing directories'
+    Assert-OrdinaryItem $root
+    for ($ancestor = $dir; $ancestor; $ancestor = $ancestor.Parent) {
+        Assert-OrdinaryItem $ancestor
+        Require ($ancestor.FullName -ne $root.FullName -and
+            -not (Test-Path -LiteralPath (Join-Path $ancestor.FullName '.git'))) 'Report inside release tree or Git'
     }
-} catch { Say "  NOT READABLE: $($_.Exception.Message)" }
+    $out = Join-Path $dir.FullName ("viewer_release_inspect_" + [guid]::NewGuid().ToString('N') + '.txt')
+    $release = Join-Path $root.FullName $ReleaseId
+    $manifestPath = Join-Path $root.FullName "release-$ReleaseId.json"
+    $launcher = Join-Path $release 'run_viewer.py'
+    Assert-OrdinaryItem (Get-Item -LiteralPath $manifestPath -Force)
+    $remaining = Get-ExpectedFiles
+    Assert-OrdinaryItem (Get-Item -LiteralPath $release -Force)
+    foreach ($path in $root.FullName, $manifestPath, $release) { Save-AclEvidence $path }
+    Compare-ReleaseTree $release $remaining
+    Require ($remaining.Count -eq 0) "Missing files: $($remaining.Keys -join ', ')"
+    Record "Matched $ExpectedFileCount/$ExpectedFileCount files"
+    Record 'Launcher for private import-order review:'
+    Record (Get-Content -LiteralPath $launcher -Encoding UTF8 -Raw)
+    Test-TaskIdentity
+    $code = 0
+} catch [IO.InvalidDataException] {
+    Record $_.Exception.Message
+    $code = 1
+} catch {
+    Record "Inspection incomplete: $($_.Exception.Message)"
+    $code = 2
+}
 
-[IO.File]::WriteAllLines($out, $lines)
-Write-Host ''
-Write-Host "report written: $out"
+$status = @('PASS','FAIL','BLOCKED')[$code]
+Record "RESULT=$status"
+if ($out) {
+    try {
+        $stream = [IO.File]::Open($out, 'CreateNew', 'Write', 'None')
+        try {
+            $writer = [IO.StreamWriter]::new($stream, [Text.Encoding]::UTF8)
+            try { foreach ($line in $lines) { $writer.WriteLine($line) } }
+            finally { $writer.Dispose() }
+        } finally { $stream.Dispose() }
+    } catch { Write-Host 'RESULT=BLOCKED (cannot write private report)'; exit 2 }
+    Write-Host "Private report: $out"
+}
+Write-Host "RESULT=$status"
+exit $code

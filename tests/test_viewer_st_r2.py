@@ -5,11 +5,13 @@ VIEWER_DIR (the "before" run points it at 194c3bb). Never reads a real capture l
 never opens a serial port; the HTTP checks serve simulated logs on an ephemeral
 127.0.0.1 port of a child process and close it.
 
-    python tests/test_viewer_st_r2.py            # after
-    VIEWER_DIR=<copy of 194c3bb>/viewer python tests/test_viewer_st_r2.py   # before
+    python -I -B tests/test_viewer_st_r2.py
 """
+import io
 import json
 import os
+import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -298,22 +300,23 @@ if os.environ.get("R2_SKIP_LOAD"):                # quick runs (mutation check) 
 
 # --- 6. four lifts, large simulated logs, answered within the Dell budget -------------------
 BUDGET_S = 4.55
-root = tempfile.mkdtemp(prefix="r2_6_")
-now = datetime.now().replace(microsecond=0) - timedelta(minutes=10)
+TRANSPORT_S = 0.25                         # simulated channel setup, not a measured network latency
+SIZES = {1: 13 << 20, 2: 13 << 20, 3: 20 << 20, 5: 13 << 20}
+fixture = tempfile.TemporaryDirectory(prefix="r2_6_")
+root = fixture.name
+now = datetime.now(TZ).replace(tzinfo=None, microsecond=0) - timedelta(minutes=10)
 start = now - timedelta(days=11)
-t_mk = time.time()
-for n in (1, 2, 3, 5):
+t_mk = time.monotonic()
+for n, target in SIZES.items():
     pth = path_of(root, n)
-    with open(pth, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(header(start, n) + "\n" + beacon(start, n) + "\n")
-        # A realistic day: parked spells (a heartbeat row every 60 s, a beacon every 30 s) and
-        # trips of single-step code changes every ~1.5 s with RUNNING closed - the real
-        # sessions are 12-20 MB over 11 days (21 Dec).
+    with io.StringIO() as fh:
+        # Keep the original mixed trips/park tail, including its fixed board counter
+        # (few settled stops, so the legacy Viewer must search far back).
+        fh.write(beacon(start, n) + "\n")
         t = start + timedelta(seconds=10)
-        target = (20 if n == 3 else 13) << 20
-        rnd = __import__("random").Random(n)
+        rnd = random.Random(n)
         code, nextb = 2, t
-        while fh.tell() < target and t < now - timedelta(minutes=5):
+        while t < now - timedelta(minutes=5):
             park = rnd.randint(60, 600)
             end_park = t + timedelta(seconds=park)
             while t < end_park:
@@ -331,20 +334,38 @@ for n in (1, 2, 3, 5):
                     nextb += timedelta(seconds=30)
                 fh.write(row(t, code, running=True) + "\n")
             t += timedelta(seconds=3)
-    # the newest lines at the real current time, so the answer is VALID while the test runs
-    tail_t = datetime.now().replace(microsecond=0)
-    with open(pth, "a", encoding="utf-8", newline="\n") as fh:
-        fh.write(beacon(tail_t, n) + "\n" + row(tail_t) + "\n")
-    touch(pth, tail_t)
-print("note: wrote 4 simulated logs (%d MB) in %.1f s" % (sum(os.path.getsize(path_of(root, n)) for n in (1, 2, 3, 5)) >> 20,
-                                                          time.time() - t_mk))
+        body = fh.getvalue()
+    # Fill the deficit with earlier, dated lines in the SAME session, as in
+    # the audit. Ten ST rows and one beacon per 30 s, in chronological order.
+    group_bytes = len(beacon(start, n)) + 1 + 10 * (len(row(start)) + 1)
+    groups = max(0, (target - len(body) + group_bytes - 1) // group_bytes)
+    t = start - timedelta(seconds=30 * groups)
+    with open(pth, "x", encoding="ascii", newline="\n") as fh:
+        fh.write(header(t, n) + "\n")
+        suffix = row(t)[8:] + "\n"
+        while t < start:
+            fh.write(beacon(t, n) + "\n")
+            for _ in range(10):
+                fh.write(t.strftime("%H:%M:%S") + suffix)
+                t += timedelta(seconds=3)
+        fh.write(body)
+    size = os.path.getsize(pth)
+    ok(size >= target, "6: lift %d fixture %d bytes >= %d" % (n, size, target))
+print("note: generated four simulated logs in %.1f s" % (time.monotonic() - t_mk))
 
 launcher = r"""
 import os, sys, importlib.util, http.server
+from pathlib import Path
 viewer = sys.argv[1]
 spec = importlib.util.spec_from_file_location("lift_view", os.path.join(viewer, "lift_view.py"))
 lv = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lv)
+code = Path(os.environ["LIFT_VIEW_CODE"]).resolve()
+assert Path.cwd() == Path(os.environ["LIFT_VIEW_ROOT"]).resolve()
+for name in ("lift_now", "lift_decode", "capture_status"):
+    assert Path(sys.modules[name].__file__).resolve() == code / (name + ".py")
+if sys.argv[2] == "candidate":
+    assert Path(lv.st_age.__file__).resolve() == Path(viewer).resolve() / "st_age.py"
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), lv.Handler)
 print(srv.server_address[1], flush=True)
 srv.serve_forever()
@@ -352,61 +373,135 @@ srv.serve_forever()
 lf = os.path.join(tempfile.mkdtemp(prefix="r2_launch_"), "sandbox_launcher.py")
 open(lf, "w", encoding="utf-8").write(launcher)
 
-# the Viewer as it runs today (b7c9b01, no ST), pointed at the same simulated logs
+# The comparison Viewer (b7c9b01, no ST), pointed at the same simulated logs.
 base_dir = tempfile.mkdtemp(prefix="r2_base_")
-src = subprocess.run(["git", "-C", REPO, "show", "b7c9b01:viewer/lift_view.py"], capture_output=True, text=True).stdout
+src = subprocess.run(["git", "-C", REPO, "show", "b7c9b01364ca56af85beeb96335c1031b7af8bed:viewer/lift_view.py"],
+                     capture_output=True, encoding="utf-8", check=True).stdout
 ok(bool(src), "6: the baseline Viewer is available for the timing comparison")
 src = src.replace('ROOT = "D:/WhizdomLift"', 'ROOT = os.environ["LIFT_VIEW_ROOT"]').replace(
     'sys.path.insert(0, ROOT)', 'sys.path.insert(0, os.environ["LIFT_VIEW_CODE"])')
 open(os.path.join(base_dir, "lift_view.py"), "w", encoding="utf-8").write(src)
-open(os.path.join(base_dir, "board.html"), "wb").write(open(os.path.join(VIEWER, "board.html"), "rb").read())
+shutil.copyfile(os.path.join(VIEWER, "board.html"), os.path.join(base_dir, "board.html"))
 
 
-def run_viewer(vdir, polls=3, gap=11.0):
-    """(first answer s, first JSON, [steady answer s], final per-lift freshness or None)."""
-    env = dict(os.environ, LIFT_VIEW_ROOT=root, LIFT_VIEW_CODE=REPO)
-    proc = subprocess.Popen([sys.executable, "-I", "-B", lf, vdir], stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, env=env, text=True)
+def check_sample(d, last, code, previous):
+    """Simulate the receiver and check that a fresh time never covers an older position/ST."""
+    stamp = datetime.fromisoformat(d["st_sampled_at"])
+    age = time.time() - datetime.strptime(d["now"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ).timestamp()
+    ok(-5 <= age < 10 and d["now"] == stamp.astimezone(TZ).strftime("%Y-%m-%d %H:%M:%S"),
+       "6: current report, matching local and UTC second", (age, d["now"], stamp))
+    if previous == d:                             # a 2 s poll can land just before cache expiry
+        return
+    if previous is not None:
+        ok(d["st_sampled_at"] > previous["st_sampled_at"], "6: rebuilt sample advances")
+    elapsed_ms = round(stamp.timestamp() * 1000) - to_ms(last)
+    ok(0 <= elapsed_ms < 90000, "6: sampled after the latest simulated ST", elapsed_ms)
+    expected = last.replace(tzinfo=TZ).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    for lift in d["lifts"]:
+        values = (lift["st_freshness"], lift["last_valid_st_at"], lift["last_valid_st_age_s"])
+        if values not in (("UNKNOWN", None, None), ("VALID", expected, elapsed_ms / 1000)):
+            ok(False, "6: exact ST or UNKNOWN while catching up", (lift["lift"], values, expected, elapsed_ms))
+        if lift.get("last_line") != str(last) or lift.get("code") != code:
+            ok(False, "6: latest settled position", (lift["lift"], lift.get("last_line"), lift.get("code"), last, code))
+
+
+def run_viewer(vdir, label, folder):
+    """Time the entire response, including simulated transport and JSON parsing.
+
+    The diagnostic read limit lets even a rejected response finish for comparison.
+    The candidate must meet BUDGET_S on every request, regardless of baseline speed.
+    """
+    for n in SIZES:
+        shutil.copyfile(path_of(root, n), path_of(folder, n))
+    env = dict(os.environ, LIFT_VIEW_ROOT=folder, LIFT_VIEW_CODE=REPO, VIEWER_DIR=vdir)
+    proc = subprocess.Popen([sys.executable, "-I", "-B", lf, vdir, label], stdout=subprocess.PIPE,
+                            cwd=folder, env=env, text=True)
     try:
         port = int(proc.stdout.readline())
         op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        times, reports, phases = [], [], []
 
-        def get():
+        def get(phase, code, last):
             t0 = time.perf_counter()
-            d = json.loads(op.open("http://127.0.0.1:%d/api/now" % port, timeout=60).read())
-            return time.perf_counter() - t0, d
-        first, d1 = get()
-        steady, d = [], d1
-        for _ in range(polls):
-            time.sleep(gap)                           # past REFRESH_S: the old fields are recomputed
-            for n in (1, 2, 3, 5):                    # the logs grow, as live ones do
-                pth = path_of(root, n)
-                tn = datetime.now().replace(microsecond=0)
-                append(pth, [beacon(tn, n), row(tn)], tn)
-            took, d = get()
-            steady.append(took)
-        final = {x["lift"]: x.get("st_freshness") for x in d["lifts"]}
-        return first, d1, steady, final
+            time.sleep(TRANSPORT_S)
+            with op.open("http://127.0.0.1:%d/api/now" % port, timeout=30) as response:
+                body = response.read()
+                d = json.loads(body)
+            elapsed = time.perf_counter() - t0
+            times.append(elapsed)
+            sizes = [os.path.getsize(path_of(folder, n)) for n in SIZES]
+            states = [x.get("st_freshness") for x in d["lifts"]]
+            print("%s #%d %s bytes=%s total=%.3fs (incl. %.2fs transport) took_s=%s %s now=%s ST=%s" %
+                  (label, len(times), phase, sizes, elapsed, TRANSPORT_S, d["took_s"],
+                   "OVER" if elapsed > BUDGET_S else "WITHIN", d["now"], states), flush=True)
+            ok([x["lift"] for x in d["lifts"]] == list(SIZES), "6: four lift IDs in order")
+            if label == "candidate":
+                ok(elapsed <= BUDGET_S, "6: request #%d <= %.2f s" % (len(times), BUDGET_S), elapsed)
+                check_sample(d, last, code, reports[-1] if reports else None)
+            phases.append("cache" if reports and d == reports[-1] else phase)
+            reports.append(d)
+            return body
+
+        def grow(code):
+            # A full second in the past so the new code has passed the debounce window.
+            t = datetime.now(TZ).replace(tzinfo=None, microsecond=0) - timedelta(seconds=1)
+            for n in SIZES:
+                append(path_of(folder, n), [beacon(t, n), row(t, code)], t)
+            return t
+
+        last = grow(2)
+        cold = get("cold", 2, last)
+        start_poll = time.monotonic()
+        cached = get("cache", 2, last)
+        if label == "candidate":
+            ok(cold == cached, "6: immediate cache hit preserves the entire report")
+        for i in range(1, 7):                     # every two seconds through the 10 s cache expiry
+            time.sleep(max(0, start_poll + 2 * i - time.monotonic()))
+            get("quiet", 2, last)
+        if label == "candidate":
+            ok(reports[-1]["st_sampled_at"] > reports[0]["st_sampled_at"], "6: quiet samples progress")
+        next_poll = time.monotonic() + 2
+        for code in (3, 5, 6):
+            time.sleep(max(0, next_poll - time.monotonic()))
+            next_poll = time.monotonic() + 2
+            last = grow(code)
+            get("append", code, last)
+            if time.monotonic() >= next_poll:    # avoid a burst after a slow diagnostic response
+                next_poll = time.monotonic() + 2
+        if label == "candidate":
+            ok(reports[-1]["st_sampled_at"] > reports[-4]["st_sampled_at"], "6: samples advance during appends")
+        time.sleep(11)                           # recovery after the last append, past REFRESH_S
+        get("settled", code, last)
+        if label == "candidate":
+            ok(reports[-1]["st_sampled_at"] > reports[-2]["st_sampled_at"], "6: sample advances after expiry")
+        final = {x["lift"]: x.get("st_freshness") for x in reports[-1]["lifts"]}
+        return times[0], reports[0], times[1:], phases[1:], final
     finally:
-        proc.kill()
+        proc.terminate()
         proc.wait()
+        proc.stdout.close()
 
 
-b_first, _, b_steady, _ = run_viewer(base_dir)
-n_first, n_d1, n_steady, n_final = run_viewer(VIEWER)
+with tempfile.TemporaryDirectory(prefix="r2_baseline_") as log_dir:
+    b_first, _, b_steady, b_phases, _ = run_viewer(base_dir, "baseline", log_dir)
+with tempfile.TemporaryDirectory(prefix="r2_candidate_") as log_dir:
+    n_first, n_d1, n_steady, n_phases, n_final = run_viewer(VIEWER, "candidate", log_dir)
+fixture.cleanup()
 print("note: baseline Viewer (no ST): first %.2f s, steady %s s" % (b_first, ["%.2f" % x for x in b_steady]))
 print("note: this Viewer:            first %.2f s, steady %s s" % (n_first, ["%.2f" % x for x in n_steady]))
 print("note: first answer per lift:", {x["lift"]: x.get("st_freshness") for x in n_d1["lifts"]})
 ok(n_first - b_first <= 1.0, "6: the ST part adds at most 1 s to the first answer (%.2f s vs %.2f s without it)" % (n_first, b_first))
 ok(max(n_steady) - max(b_steady) <= 1.0,
    "6: ... and at most 1 s to later answers (worst %.2f s vs %.2f s)" % (max(n_steady), max(b_steady)))
+for index, (candidate, phase) in enumerate(zip(n_steady, n_phases, strict=True)):
+    # A slow baseline can miss polling slots and serve a cached body when this
+    # Viewer rebuilt one. Compare like requests, preferring the same slot.
+    ref = b_phases.index(phase) if phase != b_phases[index] and phase in b_phases else index
+    delta = candidate - b_steady[ref]
+    ok(delta <= 1.0, "6: request #%d vs baseline #%d delta %+.3f s <= 1 s" % (index + 2, ref + 2, delta))
 ok(n_final and all(v == "VALID" for v in n_final.values()), "6: once read, all four lifts are VALID", n_final)
 over = [x for x in [n_first] + n_steady if x > BUDGET_S]
-print("BUDGET %.2f s: %s" % (BUDGET_S, "within" if not over else
-      "OVER in %d of %d answers (worst %.2f s) - the baseline Viewer without ST is over too (worst %.2f s): the time "
-      "is the existing lift_now work on these simulated logs" % (len(over), 1 + len(n_steady), max(over),
-                                                                 max([b_first] + b_steady))))
-
+print("BUDGET %.2f s: %d failures of %d requests" % (BUDGET_S, len(over), len(n_steady) + 1))
 print()
 print("%s, %d failure(s)" % ("PASS" if not fails else "FAIL", fails))
 sys.exit(1 if fails else 0)
